@@ -2,164 +2,149 @@
 
 ## 1. Executive Summary & System Architecture
 
-This document specifies a new, standalone bare-metal Rust firmware repository (`uno-lcd-relay`) targeting an **Arduino Uno R3-compatible board (ATmega328P, 16 MHz, 32 KB Flash, 2 KB SRAM, 1 KB EEPROM, 5 V logic)**. The device receives framed relay payloads over UART from the existing `esp8266-rs` firmware (`57600 8N1`, COBS + CRC-16/XMODEM little-endian + `0x00` delimiter) and renders messages and status onto a **16×2 HD44780-compatible (1602) character LCD**.
+This document specifies a standalone bare-metal Rust firmware repository (`uno-lcd-relay`) targeting an **Arduino Uno R3-compatible board (ATmega328P, 16 MHz, 32 KB Flash, 2 KB SRAM, 1 KB EEPROM, 5 V logic)**. The Uno operates strictly as a **display-only receiver**: an ESP8266 (`esp8266-rs`) acts solely as a Wi-Fi-to-UART bridge—accepting text over Wi-Fi via `HTTP POST /relay` (postcard `Envelope` from the TUI or raw text from `curl`) and emitting framed `57600 8N1` payloads (`COBS(payload || CRC16-XMODEM LE) || 0x00`) over UART—which the Uno decodes and renders onto a **16-pin 16×2 HD44780 (1602) character LCD** in **4-bit parallel mode**.
 
 ```text
-┌───────────────────────────┐   3.3 V UART TX (57600 8N1)    ┌───────────────────────────────┐
-│   ESP8266 (esp8266-rs)    │ ── UART1 GPIO2 (preferred) ──► │  Arduino Uno R3 (ATmega328P)  │
-│  HTTP POST /relay (≤256B) │    or UART0 GPIO1 (boot noise) │  USART0 RX (PD0) + RX ISR     │
-│  COBS(payload||CRC16)||00 │ ────────── Common GND ──────── │  In-place COBS/CRC + Postcard │
-└───────────────────────────┘                                │  HD44780 16x2 Driver (4-bit   │
-                                                             │  GPIO or I2C PCF8574 backend) │
-                                                             └──────────────┬────────────────┘
-                                                                            │ 5 V logic
-                                                                            ▼
-                                                             ┌───────────────────────────────┐
-                                                             │     1602 HD44780 16x2 LCD     │
-                                                             └───────────────────────────────┘
+Wi-Fi (TUI postcard / curl raw text)
+        │  HTTP POST /relay (≤256 B)
+        ▼
+┌───────────────────────────────┐  3.3 V UART TX (57600 8N1)   ┌──────────────────────────────────┐
+│     ESP8266 (esp8266-rs)      │ ── UART1 GPIO2 (preferred) ─►│   Arduino Uno R3 (ATmega328P)    │
+│   Wi-Fi-to-UART Bridge Only   │    (or UART0 GPIO1)          │   Display-Only Receiver          │
+│   Own 3.3 V ≥500 mA Supply    │  [Flash-Isolate Jumper +     │   USART0 RX (PD0) + RX ISR       │
+│   COBS(payload||CRC16)||0x00  │   Diode / Level Shifter]     │   In-Place COBS/CRC + Postcard   │
+└──────────────┬────────────────┘ ──────── Common GND ──────── │   HD44780 4-Bit Parallel Driver  │
+               │                                               │   32 B Shadow Buffer (2×16 rows) │
+          Common GND                                           └────────────────┬─────────────────┘
+                                                                                │ 5 V logic + 5 V rail
+                                                                                │ (RS, E, D4–D7; RW=GND)
+                                                                                ▼
+                                                               ┌──────────────────────────────────┐
+                                                               │   16-Pin 1602 HD44780 16×2 LCD   │
+                                                               │   10 kΩ VO pot, opt. 220 Ω BL    │
+                                                               └──────────────────────────────────┘
 ```
 
 ### Key Architectural Decisions
 
-| Area | Primary Recommendation | Rationale |
+| Area | Decision | Rationale |
 |---|---|---|
-| **Language / Toolchain** | Pure Rust (`avr-none`, `-C target-cpu=atmega328p`, nightly + `-Z build-std=core`, `avr-gcc` linker) | Official upstream Tier 3 target; no custom `rustc` fork required. |
+| **Language / Toolchain** | Pure Rust (`avr-none`, `-C target-cpu=atmega328p`, pinned nightly + `-Z build-std=core`, `avr-gcc` linker, `ravedude`/`avrdude`) | Official upstream Tier 3 target; no custom `rustc` fork required. |
 | **HAL / PAC** | `avr-hal` (`arduino-hal` / `atmega-hal` pinned git rev) + `avr-device` (`0.9.x`) + `embedded-hal` `1.0` | Active ecosystem with `embedded-hal 1.0` support; direct register access for `USART_RX` ISR. |
-| **UART Link** | **Hardware USART0 (`PD0` RX)** with `U2X0=1, UBRR0=34` (`-0.79%` error) + `USART_RX` ISR ring buffer + flash-isolation jumper/switch | Reliable continuous 57600-baud reception; the ESP is only a TX bridge and is isolated while USB-flashing the Uno. |
-| **ESP8266 TX Source** | **ESP8266 UART1 TX (`GPIO2`)** (already active in `esp8266-rs`) | Dedicated 57600 relay stream with zero ROM boot noise; decoder still tolerates UART0 boot noise. |
-| **LCD Interface** | Pure-Rust HD44780 driver over an internal `LcdBus` trait: **4-bit parallel (6 GPIO)** only | 16-pin 1602 confirmed; no I2C backpack, no 74HC595 needed; 100% host-testable via mock bus. |
-| **SRAM Optimization** | **In-place COBS decode** inside a single 264-byte frame buffer + **zero-copy borrowed** `EnvelopeRef<'a>` decoding | Cuts decoding SRAM from ~910 B (naive copy) to ~274 B — critical inside 2,048 B total SRAM. |
-| **Repository Layout** | Cargo workspace with a host-testable `#![no_std]` `relay-core` library crate + `uno-firmware` AVR binary crate | Runs `cargo test` natively on `x86_64` host for protocol, wrapping, LCD state machine, and fuzz/noise tests. |
+| **System Roles** | ESP8266 is a Wi-Fi-to-UART bridge only; Uno is a display-only receiver (no return link); Uno flashed over USB via Optiboot | Keeps firmware simple and unidirectional; isolate ESP TX on `PD0` with a jumper/switch during USB flashing. |
+| **UART Link** | Hardware **USART0 RX (`PD0`)** at `57600 8N1` (`U2X0=1, UBRR0=34`, `-0.79%` error) + `USART_RX` ISR ring buffer; **no software UART** | Rock-solid 57600 reception even during LCD delays; ESP UART1 TX (`GPIO2`) preferred (UART0 also tolerated). |
+| **LCD Interface & Power** | 16-pin 1602 in **4-bit parallel mode only** (`RS`, `E`, `D4–D7`; `RW` tied to `GND`), powered from Uno 5 V rail (~2 mA logic + ~10–20 mA backlight) | No I2C backpack and no 74HC595 needed; fast ~1.6 ms full refresh; 100% host-testable via `LcdBus` trait. |
+| **Display Layout & Scroll** | Two independent 16-char DDRAM lines (`0x00–0x0F`, `0x40–0x4F`), 32 B shadow buffer; `\n`-split + 16-col hard-wrap; **vertical running scroll** for >2 lines | Matches true HD44780 row memory; static for ≤2 lines, readable 2-line viewport advancing 1 line every ~1.5 s for longer text. |
+| **Command Scope** | Display-only: `Text` & raw payloads rendered (non-printable as hex preview), `Ping` shows ~1 s status/heartbeat, `SetPin`/`SetPwm` not actuated | Eliminates remote GPIO side effects and keeps flash/SRAM footprint lean. |
+| **SRAM Optimization** | In-place COBS decode in a single 264-byte frame buffer + zero-copy borrowed `EnvelopeRef<'a>` | Keeps static/main state compact inside the ATmega328P's 2,048 B SRAM. |
+| **Repository Layout** | Cargo workspace with host-testable `#![no_std]` `uno-relay-core` crate + `uno-lcd-firmware` AVR binary crate | Runs `cargo test` natively on the host with golden frames from `esp8266-rs/crates/protocol`. |
 
 ---
-
-## 1.1 Resolved decisions (2026-12-31)
-
-1. **LCD module:** 16-pin HD44780-compatible 1602, driven in **4-bit parallel**
-   (RS, E, D4-D7; RW tied to GND). No I2C backpack and **no 74HC595** are
-   needed on the Uno R3; the shift-register and I2C bus backends are out of
-   scope (kept only as future options).
-2. **Roles:** The ESP8266 is only a Wi-Fi-to-UART bridge. Text is sent over
-   Wi-Fi to the ESP (`POST /relay` from the TUI or curl), the ESP emits the
-   COBS + CRC-16 frame over its UART, and the Uno is a **display-only
-   receiver**: it decodes the frame and postcard payload and renders the text
-   on the 1602. There is no Uno-to-ESP return path.
-3. **Flashing the Uno:** Over USB via the onboard bootloader (ravedude /
-   avrdude). Since the ESP's TX shares `PD0` with the Uno USB-serial bridge,
-   isolate the ESP TX line with a jumper/switch (or unplug it) while flashing;
-   the ESP is not involved in flashing the Uno. Keep hardware USART0 at 57600.
-4. **Long text:** Use a **running horizontal scroll (marquee)** for text that
-   does not fit the 32-character 2x16 window instead of paging/truncation.
-   Proposed default: wrap to a 2-row 32-column window; step one column left
-   every ~250 ms with a ~1 s pause at the start and end, looping while the
-   message is current. Short text (<= 32 chars) is shown statically.
-5. **Command scope:** The Uno is display-only. `Text` (and raw `curl` text)
-   are displayed; `Ping` can show a brief status/heartbeat; `SetPin`/`SetPwm`
-   are not actuated (rendered as a short label or ignored) unless requested
-   later.
 
 ## 2. Rust-on-AVR Toolchain Feasibility & Ecosystem Verification
 
 ### 2.1 Target & Compiler Status
 - **Target triple:** `avr-none` (Tier 3 built-in target in upstream `rustc`, replacing legacy custom `.json` target specs and `avr-unknown-gnu-atmega328`).
 - **CPU selection:** Because `avr-none` is generic across AVR cores, `-C target-cpu=atmega328p` is mandatory in `.cargo/config.toml`.
-- **Nightly requirement:** Building `core` for a Tier 3 target requires Cargo's `-Z build-std=core` and the `rust-src` component. A **pinned nightly** in `rust-toolchain.toml` is strongly recommended to prevent upstream LLVM/AVR codegen regressions from breaking builds unexpectedly.
-- **16-bit pointer caveat (`usize = u16`):** On AVR, `usize` is 16 bits. All shared protocol fields in `esp8266-rs` use explicit fixed-width types (`u8`, `u16`, `bool`, bounded strings/vecs), and `postcard` encodes sequence lengths as varints (mapped through Serde's `u64` model), so wire compatibility with 32-bit ESP8266 and 64-bit host TUI is safe as long as lengths fit in `u16` (max payload is 256 B).
+- **Nightly requirement:** Building `core` for a Tier 3 target requires Cargo's `-Z build-std=core` and the `rust-src` component. Pin a known-good nightly in `rust-toolchain.toml` to prevent upstream LLVM/AVR codegen regressions from breaking builds.
+- **16-bit pointer caveat (`usize = u16`):** On AVR, `usize` is 16 bits. All shared protocol fields in `esp8266-rs` use explicit fixed-width types (`u8`, `u16`, `bool`, bounded strings/vecs), and `postcard` encodes sequence lengths as varints, so wire compatibility with the 32-bit ESP8266 and 64-bit host TUI is preserved as long as lengths fit in `u16` (max payload is 256 B).
 
 ### 2.2 Linker & Flashing Dependencies (Non-Rust Host Tools)
-- **`avr-gcc` + `avr-libc` / `libgcc` (Required):** Upstream LLVM/Rust still relies on `avr-gcc` as the linker driver and `libgcc` for certain AVR compiler intrinsics (e.g., 32-bit multiply/divide helpers not yet complete in `compiler-builtins`).
-- **`avrdude` + `ravedude` (`0.3.x`):** `ravedude` acts as a Cargo runner (`cargo run`) that invokes `avrdude` to flash the Uno's Optiboot bootloader over USB (`115200` baud) and optionally opens a serial console.
+- **`avr-gcc` + `avr-libc` / `libgcc` (Required):** Upstream LLVM/Rust relies on `avr-gcc` as the linker driver and `libgcc` for AVR compiler intrinsics (such as 32-bit multiply/divide helpers not yet complete in `compiler-builtins`).
+- **`avrdude` + `ravedude` (`0.3.x`):** `ravedude` acts as a Cargo runner (`cargo run`) that invokes `avrdude` to flash the Uno's Optiboot bootloader over USB (`115200` baud) and optionally opens a serial monitor.
 - **Host setup options:**
   - **Debian/Ubuntu:** `sudo apt install gcc-avr avr-libc avrdude` + `cargo install ravedude`.
-  - **Nix (`flake.nix`):** `pkgs.pkgsCross.avr.buildPackages.gcc` + `pkgs.avrdude` + `rust-overlay` (nightly with `rust-src`) for fully reproducible builds.
+  - **Nix (`flake.nix`):** `pkgs.pkgsCross.avr.buildPackages.gcc` + `pkgs.avrdude` + `rust-overlay` (pinned nightly with `rust-src`) for reproducible builds.
 
-### 2.3 Crate Ecosystem & Uncertainty Flags
+### 2.3 Crate Ecosystem & Verification Notes
 
 | Crate | Verified / Expected Version | Role | Verification / Uncertainty Notes |
 |---|---|---|---|
-| `avr-device` | `0.9.x` (crates.io) | ATmega328P PAC, register definitions, `#[avr_device::interrupt(atmega328p)]`, `interrupt::free` | Verified `0.9.0` on crates.io; exact version must match what `avr-hal` re-exports to avoid duplicate PAC/vector conflicts. |
-| `arduino-hal` / `atmega-hal` | Git (`Rahix/avr-hal`, pinned commit) | Board/MCU HAL implementing `embedded-hal 1.0` | **Not published to crates.io**; consumed via `git = "https://github.com/Rahix/avr-hal", rev = "..."`. Pin `rev` + matching nightly from `avr-hal`'s CI. |
-| `embedded-hal` | `1.0.x` | Standard `OutputPin`, `DelayNs`, `I2c` traits | Supported by current `avr-hal`. |
-| `panic-halt` | `1.0.x` | Minimal panic handler (infinite loop) | Zero-bloat default; custom panic handler optional (see §2.4). |
-| `serde` | `1.0.x` (`default-features = false, features = ["derive"]`) | Wire schema deserialization | Optional if using hand-rolled postcard parser (see §5.2). |
-| `postcard` | `1.1.x`–`1.2.x` (`default-features = false`) | Postcard decoding | **Verify flash size on `avr-none` during Milestone 1.** If `serde`+`postcard` adds >6 KB flash or hits an LLVM AVR bug with `u64` varint shifts, fall back to the ~80-line hand-rolled decoder (§5.2). |
+| `avr-device` | `0.9.x` (crates.io) | ATmega328P PAC, register definitions, `#[avr_device::interrupt(atmega328p)]`, `interrupt::free` | Must match the exact version re-exported by `avr-hal` to avoid duplicate PAC/vector conflicts. |
+| `arduino-hal` / `atmega-hal` | Git (`Rahix/avr-hal`, pinned commit) | Board/MCU HAL implementing `embedded-hal 1.0` | Not published to crates.io; consumed via `git = "https://github.com/Rahix/avr-hal", rev = "..."`. Pin `rev` + matching nightly from `avr-hal`'s CI. |
+| `embedded-hal` | `1.0.x` | Standard `OutputPin`, `DelayNs` traits | Supported by current `avr-hal`. |
+| `panic-halt` | `1.0.x` | Minimal panic handler (infinite loop) | Zero-bloat default; optional custom LED-blink panic handler (§2.4). |
+| `serde` | `1.0.x` (`default-features = false, features = ["derive"]`) | Wire schema deserialization | Optional if falling back to the hand-rolled postcard parser (§5.2). |
+| `postcard` | `1.1.x`–`1.2.x` (`default-features = false`) | Postcard decoding | **Verify flash size on `avr-none` in M1.** If `serde`+`postcard` adds >6 KB flash or hits an LLVM AVR bug on `u64` varint shifts, swap in the ~80-line hand-rolled decoder (§5.2). |
 
-> **Flagged Ecosystem Uncertainties to Verify in Milestone 1:**
-> 1. **Exact nightly + `avr-hal` rev pairing:** LLVM AVR backend occasionally suffers regressions on bleeding-edge nightlies (e.g., 16-bit/32-bit shift or `udiv` codegen bugs). Always pin both `rust-toolchain.toml` and `avr-hal` `rev` to the exact nightly tested in `Rahix/avr-hal` CI.
-> 2. **`avr-hal` `U2X0` baud-rate selection:** Verify in `avr-hal` source whether `57600.into_baudrate()` sets `U2X0=1` (`UBRR0=34`, `-0.79%` error) or `U2X0=0` (`UBRR0=16`, `+2.12%` error). If `avr-hal` selects `U2X0=0`, configure `UCSR0A`/`UBRR0` explicitly after init.
-> 3. **Workspace + `avr-none` target isolation:** `.cargo/config.toml` must not break `cargo test` on the host. Keep `target = "avr-none"` inside `firmware/.cargo/config.toml` (or pass `--target avr-none` via a `justfile`/Makefile alias) so root `cargo test -p uno-relay-core` runs cleanly on the host.
+> **Items to Verify in Milestone 1:**
+> 1. **Nightly + `avr-hal` rev pairing:** Pin both `rust-toolchain.toml` and `avr-hal` `rev` to a pair verified in `Rahix/avr-hal` CI.
+> 2. **`avr-hal` `U2X0` baud-rate selection:** Confirm whether `57600.into_baudrate()` configures `U2X0=1, UBRR0=34` (`-0.79%` error) or `U2X0=0, UBRR0=16` (`+2.12%` error). If `avr-hal` uses `U2X0=0`, set `UCSR0A`/`UBRR0` explicitly after peripheral init.
+> 3. **Workspace + `avr-none` target isolation:** Keep `target = "avr-none"` in `firmware/uno-lcd-firmware/.cargo/config.toml` (not workspace root) so `cargo test -p uno-relay-core` runs natively on the host.
 
 ### 2.4 Panic Handling & Compiler Profiles
-- Use `[profile.dev]` and `[profile.release]` with `opt-level = "s"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`. (AVR builds often fail to link or overflow 32 KB flash at `opt-level = 0`.)
-- **Panic handler:** Start with `panic-halt`. Optionally replace with a tiny custom `#[panic_handler]` that disables interrupts and fast-blinks the onboard LED (`PB5` / D13) so panics are visually distinguishable from idle operation without pulling in `core::fmt`.
+- Configure both `[profile.dev]` and `[profile.release]` with `opt-level = "s"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`. (AVR builds frequently fail to link or exceed 32 KB flash at `opt-level = 0`.)
+- **Panic handler:** Default to `panic-halt`. Optionally substitute a minimal `#[panic_handler]` that disables interrupts and fast-blinks the onboard LED (`PB5` / `D13`) without pulling in `core::fmt`.
 
 ---
 
-## 3. UART Strategy & Electrical Interfacing on ATmega328P
+## 3. UART Strategy, Electrical Interfacing & Power
 
-### 3.1 Electrical Level Shifting & Wiring Hazard Analysis
-- **ESP8266 TX (3.3 V) → Uno RX (5 V):** ATmega328P specifies $V_{IH(\min)} = 0.6 \times V_{CC} = 3.0\text{ V}$ at $V_{CC} = 5.0\text{ V}$. A 3.3 V CMOS output exceeds 3.0 V, so direct unidirectional connection usually works, **but** noise margin is small (~0.2–0.3 V, and shrinks if USB $V_{CC} = 5.15\text{ V}$).
-- **Hidden Uno R3 Back-Powering Hazard on `PD0`:** On an Arduino Uno R3, the USB-serial bridge (ATmega16U2 or CH340) drives `PD0` through a **1 kΩ series resistor**, idling at **5 V**. Connecting a 3.3 V ESP8266 TX pin directly to `PD0` allows $\sim(5.0 - 3.3 - 0.3)/1\text{ k}\Omega \approx 1.4\text{ mA}$ to flow into the ESP8266's ESD clamp diode (and up to ~4.7 mA if the ESP8266 is unpowered while the Uno is powered).
-- **Safe Wiring Recommendations:**
-  1. **Best:** Place a unidirectional 3.3 V → 5 V buffer (e.g., `74AHCT125` with $\overline{OE}$ tied to a flash-isolate jumper, or a BSS138 level-shifter module) between ESP8266 TX and Uno `PD0`. This gives full 5 V noise margin *and* eliminates back-powering.
-  2. **Minimal bench alternative:** A small-signal Schottky diode (e.g., BAT54 / 1N5819, cathode to ESP TX, anode to Uno `PD0`) blocks 5 V from flowing into the ESP while allowing ESP LOW to pull `PD0` to ~0.3 V (below $V_{IL(\max)} = 1.5\text{ V}$), with Uno's 1 kΩ idle-HIGH acting as the pull-up.
-  3. **Never wire Uno TX (`PD1`) → ESP8266 RX directly** (5 V damages ESP8266). The relay protocol is strictly unidirectional, so leave `PD1` unconnected to the ESP.
-  4. **ESP8266 source pin:** Connect **ESP8266 UART1 TX (`GPIO2` / D4)** rather than UART0 (`GPIO1`). Per `esp8266-rs`, UART1 carries the exact same 57600 8N1 relay stream from boot with zero 74880-baud ROM noise and stays active even if `/debug/on` is toggled. Connect **common GND**.
+### 3.1 Electrical Level Shifting, Power & Flashing Isolation
+- **ESP8266 Power Supply (Critical):** Power the ESP8266 from its own **dedicated 3.3 V ≥ 500 mA supply** (USB-to-3.3 V regulator on a DevKit/NodeMCU or external 3.3 V buck/LDO). **Do NOT power the ESP8266 from the Uno's 3.3 V pin** (which is rated for ~50–150 mA and browns out during Wi-Fi TX bursts). Connect **common GND** between the ESP8266 supply and the Uno.
+- **ESP8266 TX (3.3 V) → Uno RX (`PD0`, 5 V):**
+  - ATmega328P specifies $V_{IH(\min)} = 0.6 \times V_{CC} = 3.0\text{ V}$ at $V_{CC} = 5.0\text{ V}$. A 3.3 V CMOS output exceeds 3.0 V, so **direct bench wiring works**, though noise margin is narrow (~0.2–0.3 V, and smaller if USB $V_{CC}$ is 5.15 V).
+  - **Back-powering hazard on Uno R3 `PD0`:** The Uno's USB-serial bridge (ATmega16U2 / CH340) idles `PD0` at 5 V through a 1 kΩ series resistor, which can push ~1.4 mA (or up to ~4.7 mA if the ESP8266 is unpowered) into the ESP8266 TX pin's ESD clamp diode.
+  - **Recommended interface:**
+    1. **Best:** A unidirectional 3.3 V → 5 V level shifter (`74AHCT125` with $\overline{OE}$ wired to a flash-isolate jumper, or a `BSS138` level-shifter module) for full 5 V noise margin and zero back-powering.
+    2. **Minimal bench protection:** A small-signal Schottky diode (e.g., `BAT54` or `1N5819`, cathode to ESP TX, anode to Uno `PD0`) blocks 5 V from back-feeding the ESP while letting ESP LOW pull `PD0` to ~0.3 V (well below $V_{IL(\max)} = 1.5\text{ V}$), using the Uno's 1 kΩ idle-HIGH as pull-up.
+  - **No return link:** Leave Uno TX (`PD1`) disconnected from the ESP8266 (5 V would damage the ESP). `PD1` may remain free for optional 57600-baud USB debug output to the host PC.
+- **ESP8266 TX Pin:** Connect **ESP8266 UART1 TX (`GPIO2` / D4)** as the primary source—`esp8266-rs` outputs the clean 57600 8N1 relay stream there with zero 74880-baud ROM boot noise. **UART0 TX (`GPIO1`)** also works; the frame decoder tolerates and silently discards boot noise.
+- **Flashing Isolation:** Because Uno `PD0` is shared with the onboard USB-serial bridge used by Optiboot (`ravedude`/`avrdude`), place a **2-pin jumper or SPST switch** in series on the ESP TX → Uno `PD0` line (or pull the jumper wire) while flashing the Uno over USB.
 
-### 3.2 Hardware USART0 vs. Software Bit-Banged UART
+### 3.2 Hardware USART0 Configuration (No Software UART)
+- **Hardware USART0 RX (`PD0`) only** — no software/bit-banged UART is needed.
+- At `16 MHz`, setting **`U2X0 = 1`** and **`UBRR0 = 34`** yields $16{,}000{,}000 / (8 \times (34 + 1)) = 57{,}142.9\text{ bps}$ (**`-0.79%` error**, well within the ±2% UART tolerance).
+- Hardware double-buffered shift reception with a `USART_RX` ISR takes ~35 cycles (~2.2 µs) per byte (~1.3% CPU load at peak 57600 burst rate), allowing HD44780 timed delays (50 µs / 2 ms) to run with interrupts enabled and zero dropped bytes.
 
-| Criterion | Hardware USART0 (`PD0` RX) | Software UART on GPIO (e.g., `PD2`/INT0 + Timer2) |
-|---|---|---|
-| **57600 baud accuracy @ 16 MHz** | `U2X0=1, UBRR0=34` → 57,143 bps (**-0.79% error**, well within ±2% spec) | 1 bit = 17.36 µs = **277.8 cycles**. Half-bit = 138.9 cycles. |
-| **Burst reliability (264 B = 45.8 ms)** | **Rock-solid.** Double-buffered hardware shift register + `USART_RX` ISR (~35 cycles/byte = 2.2 µs, ~1.3% CPU load). | **Fragile at 57600.** Rust ISR prologue/epilogue takes ~30–50 cycles; any critical section >4 µs or timer jitter causes framing errors. |
-| **LCD delay compatibility** | **Full.** Interrupts stay enabled during HD44780 50 µs / 2 ms delays; RX ISR buffers bytes in background. | **Poor.** Polling bit-bang cannot overlap LCD writes; interrupt bit-bang conflicts with any `interrupt::free` section. |
-| **USB flashing conflict** | **Yes:** ESP TX on `PD0` contends with USB-serial bridge during Optiboot flashing. | **None:** `PD0`/`PD1` remain completely free for USB flashing & `ravedude` console. |
-| **USB debug output** | **TX-only works** (`PD1` at 57600 baud prints telemetry to host USB while `PD0` receives from ESP). | Full duplex USB debug at any baud. |
-
-**Decision:**
-- **Primary:** Use **Hardware USART0 (`PD0`)** with a physical **2-pin jumper / SPST switch** (or `74AHCT125` enable jumper) on the ESP→`PD0` line to disconnect during USB flashing (or flash via the 6-pin ICSP header).
-- **Contingency (only if user refuses a flashing jumper):** `esp8266-rs` already supports configurable `uart_baud` (`9600`–`115200`) via `POST /setup`. At **9600 baud** (1,667 cycles/bit) or **19200 baud** (833 cycles/bit), an RX-only `INT0` + `Timer2` software UART on `PD2` becomes practical and leaves `PD0`/`PD1` untouched.
-
-### 3.3 Interrupt-Driven RX Buffer Strategy
-- **Hardware rate:** At 57600 8N1 (10 bits/byte), 1 byte arrives every **173.6 µs**.
-- **Worst-case main-loop stall:** A full 32-char 4-bit parallel LCD redraw takes ~1.6 ms (~9–10 incoming bytes); an I2C PCF8574 redraw takes ~13 ms (~75 incoming bytes).
-- **Ring buffer:** A statically allocated power-of-2 **SPSC ring buffer (`RxRing<128>`)** (128 bytes for parallel LCD; bump to `256` if using I2C LCD):
-  - `buf: [u8; 128]`, `head: AtomicU8` (or `u8` inside critical section — note AVR has no hardware CAS, so `u8` loads/stores are single-cycle atomic on 8-bit AVR!), `tail: u8`, `overruns: u16` (incremented on ring-full or hardware `DOR0` / `FE0` flag).
-  - **ISR (`USART_RX`):** Read `UCSR0A` (capture `FE0`/`DOR0` error bits *before* reading `UDR0`), read `UDR0`, push into ring if `(head + 1) & 0x7F != tail`, else increment `overruns`. Total ISR time: **< 3 µs**.
-  - **Main loop:** Drains bytes from `RxRing` into `FrameDecoder::feed(byte)` with **no interrupts disabled** except a 2-cycle index read (actually single-byte `head`/`tail` reads/writes on 8-bit AVR are inherently atomic with `core::ptr::read_volatile`/`write_volatile` + compiler fence, avoiding even `cli`/`sei`!).
+### 3.3 Interrupt-Driven RX Ring Buffer
+- **Byte arrival rate:** At `57600 8N1` (10 bits/byte), 1 byte arrives every **173.6 µs**.
+- **Worst-case main-loop stall:** A full 32-character 4-bit parallel LCD update takes **~1.6 ms** (~9–10 incoming bytes).
+- **Ring buffer (`RxRing<128>`):** Statically allocated 128-byte power-of-2 SPSC ring buffer (>12× margin over a full LCD redraw):
+  - Fields: `buf: [u8; 128]`, `head: u8`, `tail: u8`, `overruns: u16`, `framing_errs: u16`.
+  - **`USART_RX` ISR:** Read `UCSR0A` first to capture `FE0`/`DOR0` flags, read `UDR0`, store into `buf[head & 0x7F]` if `(head.wrapping_add(1) & 0x7F) != tail`, otherwise increment `overruns`. Total ISR time: **< 3 µs**.
+  - **Main loop:** Drains bytes from `RxRing` into `InPlaceFrameDecoder::feed(byte)`. Single-byte `head`/`tail` reads and writes are naturally atomic on 8-bit AVR (using volatile access + compiler fence), avoiding `cli`/`sei` latency in the hot path.
 
 ---
 
 ## 4. 1602 HD44780 LCD Interfacing & Pure-Rust Driver
 
-### 4.1 Interfacing Comparison
+### 4.1 16-Pin 1602 Wiring & Power (4-Bit Parallel Only)
+The 1602 LCD is driven directly in **4-bit parallel mode** (`RS`, `E`, `D4–D7`, `RW` tied to `GND`). No I2C backpack and no 74HC595 shift register are used.
 
-| Option | Uno Pins Used | Extra Hardware | 32-Char Refresh Time | Pros / Cons |
+- **Power budget:** Powered directly from the **Uno 5 V rail**: HD44780 logic draws **~2 mA** and the LED backlight draws **~10–20 mA** (total ~12–22 mA, well within USB/regulator limits).
+- **Contrast:** Wire a **10 kΩ potentiometer** between `5 V` and `GND` with the wiper connected to `VO` (pin 3).
+- **Backlight:** Connect `A` (pin 15) to `5 V` through an **optional 220 Ω current-limiting resistor** (omit only if the 1602 PCB already has a populated series resistor on R8/R9, typically 100 Ω) and `K` (pin 16) to `GND`.
+
+| 1602 Pin | Name | Connection | ATmega328P Port | Notes |
 |---|---|---|---|---|
-| **A. 4-bit Parallel Direct GPIO (Recommended Default)** | 6 pins (`RS`, `E`, `D4`–`D7`; `RW` tied to GND) | 10 kΩ contrast pot + backlight resistor (if not on PCB) | ~1.6 ms | Works with any bare 1602 LCD; zero I2C address/backpack ambiguity; very fast; leaves 12 GPIOs free. |
-| **B. I2C PCF8574 Backpack (Feature-Flagged)** | 2 pins (`A4`/SDA, `A5`/SCL via hardware TWI) | PCF8574/PCF8574A backpack (`0x27` or `0x3F`) | ~13 ms (@ 100 kHz) | Minimal wiring (4 wires total), built-in contrast pot & backlight switch; must handle address/pin-mapping variants. |
-| **C. 74HC595 Shift Register** | 3 pins (`MOSI`, `SCK`, `LATCH`) | 74HC595 IC + wiring | ~2 ms | Only useful if pins are scarce and no I2C backpack is available; unnecessary on Uno R3. |
+| 1 | `VSS` | Uno `GND` | — | Logic ground |
+| 2 | `VDD` | Uno `5V` | — | Logic supply (~2 mA) |
+| 3 | `VO` | 10 kΩ pot wiper | — | Contrast adjust (pot ends to `5V` and `GND`) |
+| 4 | `RS` | Uno `D8` | `PB0` | Register Select (`0` = command, `1` = data) |
+| 5 | `RW` | Uno `GND` | — | Write-only mode (timed delays; busy flag not read) |
+| 6 | `E` | Uno `D9` | `PB1` | Enable strobe (≥ 1 µs pulse) |
+| 7–10 | `D0–D3` | Unconnected | — | Unused in 4-bit mode |
+| 11 | `D4` | Uno `D4` | `PD4` | Data nibble bit 0 |
+| 12 | `D5` | Uno `D5` | `PD5` | Data nibble bit 1 |
+| 13 | `D6` | Uno `D6` | `PD6` | Data nibble bit 2 |
+| 14 | `D7` | Uno `D7` | `PD7` | Data nibble bit 3 (`PD4–PD7` contiguous on `PORTD`) |
+| 15 | `A` (LED+) | Uno `5V` (via opt. 220 Ω) | — | Backlight anode (~10–20 mA) |
+| 16 | `K` (LED−) | Uno `GND` | — | Backlight cathode |
 
-### 4.2 Default Pinout (Arduino Uno R3, 4-bit Parallel Mode)
+### 4.2 Uno R3 Pin Allocation Summary
 
-| Signal | Uno Pin | ATmega328P Port | Notes |
+| Uno Pin | Port | Function | Notes |
 |---|---|---|---|
-| UART RX (from ESP) | `D0` | `PD0` | Hardware USART0 RX (via jumper / level shifter) |
-| UART TX (debug opt.) | `D1` | `PD1` | Optional 57600 debug TX to USB-serial |
-| LCD `RS` | `D8` | `PB0` | Register Select (`0`=cmd, `1`=data) |
-| LCD `E` | `D9` | `PB1` | Enable strobe |
-| LCD `D4` | `D4` | `PD4` | Upper/lower data nibble bit 0 |
-| LCD `D5` | `D5` | `PD5` | Data bit 1 |
-| LCD `D6` | `D6` | `PD6` | Data bit 2 |
-| LCD `D7` | `D7` | `PD7` | Data bit 3 (note `PD4..PD7` contiguous on `PORTD`!) |
-| LCD `RW` | GND | — | Write-only mode (timed delays; never read busy flag) |
-| Status / Heartbeat LED | `D13` | `PB5` | Onboard Uno LED (blinks on valid frame / `Ping`) |
-| Spare `SetPin` / `SetPwm` | `D3, D5*` → **`D2, D3, D10, D11, D12, A0–A5`** | `PD2, PD3, PB2–PB4, PC0–PC5` | `D3` (OC2B), `D10` (OC1B), `D11` (OC2A) support hardware PWM! |
-
-*(If I2C PCF8574 mode is selected, `A4`/`A5` drive the LCD and `D4–D9` are also freed.)*
+| `D0` | `PD0` | USART0 RX (from ESP TX) | Via flash-isolation jumper + recommended diode/level shifter |
+| `D1` | `PD1` | Optional USART0 TX | Optional 57600 debug output to host USB (never wire to ESP) |
+| `D4–D7` | `PD4–PD7` | LCD `D4–D7` | 4-bit data bus |
+| `D8` | `PB0` | LCD `RS` | Command/data select |
+| `D9` | `PB1` | LCD `E` | Enable strobe |
+| `D13` | `PB5` | Onboard Status LED | Boot blink, valid-frame pulse, `Ping` heartbeat, panic blink |
 
 ### 4.3 Pure-Rust HD44780 Driver Architecture
-Writing a small (~150-line) custom `#![no_std]` HD44780 driver avoids `embedded-hal` `0.2` vs `1.0` crate drift and makes display behavior 100% unit-testable on the host:
+A self-contained (~150-line) `#![no_std]` HD44780 driver in `uno-relay-core` avoids `embedded-hal` version churn and is 100% unit-testable on the host through a mock `LcdBus`:
 
 ```rust
 pub trait LcdBus {
@@ -170,41 +155,46 @@ pub trait LcdBus {
 }
 ```
 
-- **Datasheet Initialization Sequence (4-bit mode, 5 V):**
+- **Datasheet 4-Bit Initialization Sequence (5 V):**
   1. `delay_ms(50)` (power-on settle, spec ≥ 40 ms after $V_{CC} > 2.7\text{ V}$).
   2. `write_nibble(false, 0x03)` → `delay_ms(5)` (spec ≥ 4.1 ms).
   3. `write_nibble(false, 0x03)` → `delay_us(150)` (spec ≥ 100 µs).
   4. `write_nibble(false, 0x03)` → `delay_us(150)`.
-  5. `write_nibble(false, 0x02)` → `delay_us(150)` (switch to 4-bit interface).
-  6. Send full bytes (high nibble then low nibble, `delay_us(50)` after each byte):
+  5. `write_nibble(false, 0x02)` → `delay_us(150)` (enter 4-bit interface).
+  6. Full-byte commands (high nibble then low nibble, `delay_us(50)` after each byte):
      - `0x28` — Function Set: 4-bit, 2 lines, 5×8 font.
      - `0x08` — Display Off.
      - `0x01` — Clear Display → **`delay_ms(2)`** (spec ≥ 1.52 ms).
      - `0x06` — Entry Mode Set: increment cursor, no display shift.
      - `0x0C` — Display On, cursor off, blink off.
-- **Flicker-Free Updates (Shadow Framebuffer):**
-  - Maintain a 32-byte shadow buffer (`[[u8; 16]; 2]`) representing the current DDRAM contents.
-  - On screen update, diff the desired 2×16 frame against the shadow buffer and only issue `SetDdramAddr` (`0x80 | col` for row 0, `0xC0 | col` for row 1) + changed bytes.
-  - **Never call Clear Display (`0x01`) on routine message updates** — overwriting with spaces eliminates flicker and avoids the 2 ms blocking delay.
+- **DDRAM Addressing & Flicker-Free Shadow Buffer:**
+  - The 1602's two rows are **independent 16-character DDRAM lines**:
+    - **Row 0:** DDRAM `0x00..=0x0F` (`SetDdramAddr = 0x80 | col`).
+    - **Row 1:** DDRAM `0x40..=0x4F` (`SetDdramAddr = 0xC0 | col`).
+  - Maintain a **32-byte shadow buffer (`[[u8; 16]; 2]`)** mirroring current DDRAM contents.
+  - On every render, diff the desired 2×16 viewport against the shadow buffer and only send `SetDdramAddr` + changed bytes (tracking cursor position to avoid redundant address commands on consecutive changed cells).
+  - **Never issue Clear Display (`0x01`) on routine updates or scroll ticks**—overwriting with `0x20` spaces eliminates flicker and avoids the 2 ms blocking delay.
 
 ---
 
 ## 5. Protocol & Frame Decoding
 
 ### 5.1 Wire Format Compatibility with `esp8266-rs`
-Verified directly against `/home/tkoval/git-local/esp8266-rs/crates/protocol`:
+Matches `/home/tkoval/git-local/esp8266-rs/crates/protocol`:
 - **Framing (`frame.rs`):** `COBS(payload || CRC16-XMODEM(payload) as little-endian u16) || 0x00`
-  - `MAX_PAYLOAD = 256`, `CRC_LEN = 2`, `MAX_FRAME = 264` (including delimiter).
+  - `MAX_PAYLOAD = 256`, `CRC_LEN = 2`, `MAX_FRAME = 264` (including `0x00` delimiter).
   - `CRC16-XMODEM`: poly `0x1021`, init `0x0000`, no reflection, no final XOR (check vector: `b"123456789"` → `0x31C3`).
 - **Postcard Schema (`message.rs`):**
   ```rust
   pub const PROTOCOL_VERSION: u8 = 1;
-  // Wire-identical borrowed view (zero heapless::String/Vec copies):
+
+  // Wire-identical zero-copy borrowed view:
   pub struct EnvelopeRef<'a> {
       pub version: u8,
       pub seq: u16,
       pub payload: CommandRef<'a>,
   }
+
   pub enum CommandRef<'a> {
       Ping,                              // discriminant 0
       SetPin { pin: u8, high: bool },    // discriminant 1
@@ -215,82 +205,81 @@ Verified directly against `/home/tkoval/git-local/esp8266-rs/crates/protocol`:
   ```
 
 ### 5.2 In-Place COBS Decoding & Postcard vs. Raw Payload Dispatch
-1. **In-place COBS decode:** Because COBS decoding strictly satisfies `write <= read` at every byte, `InPlaceFrameDecoder` accumulates non-zero bytes into a single `buf: [u8; 264]`, then decodes COBS in-place on `0x00`, verifies `CRC16-XMODEM`, and returns `&[u8]` pointing directly into `self.buf[..payload_len]`.
-   - **Noise/boot resilience:** Empty frames (`len == 0`), overflowed frames (`> 263` non-zero bytes), malformed COBS code bytes, or CRC mismatches discard the frame, increment `crc_errors`/`overflows`, and resynchronize cleanly on the next `0x00`.
+1. **In-place COBS decode:** Since COBS decoding strictly satisfies `write <= read` at every index, `InPlaceFrameDecoder` collects non-zero bytes into a single `buf: [u8; 264]`, decodes COBS in-place upon `0x00`, verifies `CRC16-XMODEM`, and returns `&[u8]` referencing `self.buf[..payload_len]`.
+   - **Noise & boot resilience:** Empty frames (`len == 0`), overflowed frames (`> 263` non-zero bytes), malformed COBS code bytes, or CRC mismatches discard the frame, increment `crc_errors` / `overflows`, and resynchronize cleanly on the next `0x00`.
 2. **Postcard vs. Raw `curl` Detection:**
-   - First attempt strict postcard decoding:
-     - Using `postcard::take_from_bytes::<EnvelopeRef<'_>>(payload)` (or a ~80-line hand-rolled decoder implementing exact postcard varint/UTF-8 rules), **require BOTH `envelope.version == 1` AND `trailing_bytes.is_empty()`**.
-     - *(Important subtlety: `postcard::from_bytes` ignores trailing bytes; using `take_from_bytes` + checking `rest.is_empty()` prevents accidental partial matches on arbitrary raw text starting with `0x01`.)*
-   - If strict postcard decoding succeeds → dispatch as `DecodedPayload::Envelope(EnvelopeRef)`.
+   - First attempt strict postcard decoding via `postcard::take_from_bytes::<EnvelopeRef<'_>>(payload)` (or the fallback hand-rolled parser), requiring **both `envelope.version == 1` and `rest.is_empty()`**.
+     - *(Checking `rest.is_empty()` prevents false-positive partial matches on raw payloads that happen to begin with `0x01`.)*
+   - If strict postcard decoding succeeds → `DecodedPayload::Envelope(EnvelopeRef)`.
    - Otherwise → treat the entire CRC-verified payload as `DecodedPayload::RawCurl(&[u8])`.
 
-> **Design Option for Postcard Decoding:** Start with `postcard` (`default-features = false`) + `serde` (`derive`) on `EnvelopeRef<'a>` for guaranteed schema fidelity. If Milestone 1 shows flash size > 18 KB or LLVM AVR issues, swap in a self-contained ~80-line `decode_envelope_wire(&[u8]) -> Option<EnvelopeRef<'_>>` verified against `esp8266-rs/crates/protocol` golden byte vectors in host tests.
+> **Postcard Fallback Option:** Start with `postcard` (`default-features = false`) + `serde` (`derive`) on `EnvelopeRef<'a>` for guaranteed schema fidelity. If M1 reveals >18 KB flash or an LLVM AVR codegen bug, replace it with a ~80-line `decode_envelope_wire(&[u8]) -> Option<EnvelopeRef<'_>>` verified against golden frames from `esp8266-rs/crates/protocol`.
 
 ---
 
 ## 6. Display Behavior & 16×2 UX Specification
 
-### 6.1 Screen Layout & Message Formatting
-A 16×2 LCD has **32 visible characters** (`Row 0: 0..16`, `Row 1: 0..16`).
+### 6.1 Screen Layout & Payload Handling (Display-Only)
+The 1602 displays two independent 16-character rows (`Row 0: DDRAM 0x00–0x0F`, `Row 1: DDRAM 0x40–0x4F`).
 
-| Event / Payload | Row 0 (16 chars) | Row 1 (16 chars) | Side Effects |
+| Event / Payload | Row 0 (16 chars) | Row 1 (16 chars) | Behavior / Side Effects |
 |---|---|---|---|
-| **Boot / Idle** | `ESP-UNO RELAY   ` | `READY 57600 8N1 ` | LED brief boot blink |
-| **`Command::Text(s)`** (≤ 32 chars) | Word-wrapped / `\n`-split line 1 | Line 2 (or blank if fits on row 0) | LED pulse; if `> 32` chars, see §6.2 |
-| **`Command::Ping`** | `PING #0042      ` (or preserve msg & show badge) | `OK  RX:12 ERR:0 ` | LED toggle/pulse |
-| **`Command::SetPin { pin, high }`** | `PIN D13 -> HIGH ` (or `PIN D00 DENIED  `) | `SEQ #0042       ` | Drives pin if in safe allowlist (§6.3) |
-| **`Command::SetPwm { pin, duty }`** | `PWM D11 -> 128  ` (or `PWM D00 DENIED  `) | `SEQ #0042       ` | Sets hardware PWM if allowed |
-| **`Command::RawBytes(b)`** | If printable ASCII: wrap as text; else `RAW 12B #0042   ` | Hex preview: `DE AD BE EF ..  ` | LED pulse |
-| **Raw `curl` payload** | Printable ASCII/UTF-8 → wrap as text | Line 2 (or `RAW 24B` + hex if binary) | LED pulse |
-| **Corrupt / Boot noise** | *(No change to displayed message)* | *(No change; increment error counter)* | Silent drop |
+| **Boot / Idle** | `UNO LCD RELAY   ` | `READY 57600 8N1 ` | Brief boot blink on `D13` |
+| **`Command::Text("")` or empty raw** | *(Clears to blank or idle banner)* | *(Clears to blank or idle banner)* | Stops any active scroll; LED pulse |
+| **`Command::Text(s)`** (≤ 2 lines) | Line 0 (16 chars) | Line 1 (or blank) | Static display; LED pulse |
+| **`Command::Text(s)`** (> 2 lines) | Viewport line `top` | Viewport line `top + 1` | Vertical running scroll (§6.2); LED pulse |
+| **`Command::Ping`** | `PING #0042      ` | `OK RX:12 ERR:0  ` | Brief **~1 s status/heartbeat** overlay, then restores previous message (or idle); LED pulse |
+| **`Command::RawBytes(b)`** | Printable ASCII → wrap as text; else `RAW 12B #0042   ` | Line 1 or hex preview: `DE AD BE EF ..  ` | LED pulse; vertical scroll if printable & > 2 lines |
+| **Raw `curl` payload** | Printable ASCII → wrap as text; else `RAW 24B         ` | Line 1 or hex preview: `DE AD BE EF ..  ` | LED pulse; vertical scroll if printable & > 2 lines |
+| **`Command::SetPin` / `SetPwm`** | `PIN D13 HI (RO) ` / `PWM D11=128 (RO)` *(or ignored)* | `DISPLAY ONLY    ` *(or unchanged)* | **Not actuated** (display-only policy, §6.3) |
+| **Corrupt / Boot noise** | *(Unchanged)* | *(Unchanged)* | Silent drop; increment `crc_errs` / `overflows` |
 
-### 6.2 Wrapping, Sanitization & Long Text (> 32 chars)
-- **Character sanitization:** HD44780 ROM (A00) supports standard printable ASCII `0x20..=0x7E`. Map `\r` (ignore), `\n` (advance to row 1), `\t` (single space), and non-ASCII/control bytes to `?` (or `.` in hex view).
-- **Line wrapping:** Split on explicit `\n` first; otherwise word-wrap at the last space within columns `0..=16` (falling back to hard wrap at column 16 if a single word exceeds 16 chars).
-- **Messages > 32 chars (`Text` up to 64 chars):**
-  - **Running horizontal scroll (marquee):** Hold up to 64 chars and scroll a 2-row 32-column window left one column every ~250 ms with a ~1 s pause at the start and end, looping while the message is current. This is driven by the 1 ms Timer0/Timer1 tick and a diffed shadow-buffer redraw (never Clear Display during scrolling).
-  - **Explicit clear:** Sending an empty `Text("")` or `curl --data-binary ''` clears the display to blank (or returns to the idle status screen).
+### 6.2 Line Splitting, Hard-Wrapping & Vertical Running Scroll
+- **Character sanitization:** HD44780 ROM (A00) supports printable ASCII `0x20..=0x7E`. Ignore `\r`, treat `\n` as a forced line break, map `\t` to a single space (`0x20`), and replace non-printable/non-ASCII bytes with `?` (or render the payload as a hex preview if non-printable bytes are present in `RawBytes` / raw `curl`).
+- **Line layout (two independent 16-char rows):**
+  1. Split incoming text on `\n`.
+  2. **Hard-wrap** each segment to **16 columns** (wrapping directly at column 16 onto the next logical line, up to 16 lines / 256 characters matching `MAX_PAYLOAD`).
+- **Static vs. Vertical Running Scroll:**
+  - **≤ 2 lines (≤ 32 chars across up to 2 lines):** Displayed statically on Row 0 and Row 1 (no scrolling).
+  - **> 2 lines:** Render through a **2-line vertical viewport** (`lines[top]` on Row 0, `lines[top + 1]` on Row 1):
+    - Advance `top` by **1 line every ~1.5 s** (driven by a 1 ms Timer0/Timer1 tick).
+    - Hold a **short pause (~1.5 s extra, i.e. ~3.0 s total)** at the first viewport (`top == 0`) and last viewport (`top == line_count - 2`), then loop back to `top = 0`.
+    - All viewport transitions update through the 32-byte shadow buffer diff (no Clear Display flicker).
+  - **Non-default alternative:** A per-row horizontal marquee ticker (independent horizontal scroll on Row 0 and/or Row 1) may be added later as an optional compile-time or runtime toggle, but vertical running scroll is the default.
 
-### 6.3 Safe `SetPin` / `SetPwm` Allowlist
-To prevent remote commands from corrupting UART (`D0`, `D1`) or LCD pins (`D4–D9`), enforce a compile-time pin allowlist:
-- **Allowed `SetPin` Arduino pin numbers:** `D2`, `D3`, `D10`, `D11`, `D12`, `D13` (onboard LED), `A0–A5` (`14..=19`).
-- **Allowed `SetPwm` Arduino pin numbers:** `D3` (Timer2 OC2B), `D10` (Timer1 OC1B), `D11` (Timer2 OC2A). *(Avoid Timer0 pins `D5`/`D6` if Timer0 is used for `millis()` tick, and `D9` if used for LCD `E`.)*
-- Any disallowed pin is rejected safely and shown as `PIN Dxx DENIED` on the LCD.
+### 6.3 Display-Only Policy (`SetPin` / `SetPwm`)
+The Uno firmware does **not** actuate GPIO pins or PWM channels on `SetPin` or `SetPwm` frames. By default, receiving `SetPin` or `SetPwm` renders a short non-actuated label (e.g., `PIN D13 HI (RO)` / `DISPLAY ONLY` or `PWM D11=128 (RO)`)—or can be configured to silently ignore them—without touching any pin registers.
 
 ---
 
 ## 7. Repository & Crate Layout
-
-Create a new standalone repository `uno-lcd-relay`:
 
 ```text
 uno-lcd-relay/
 ├── Cargo.toml                  # Workspace (default-members = ["crates/uno-relay-core"])
 ├── rust-toolchain.toml         # Pinned nightly + rust-src
 ├── flake.nix                   # Optional Nix devShell (avr-gcc, avrdude, ravedude, nightly)
-├── justfile                    # Convenience commands: test-host, build-avr, flash, size
+├── justfile                    # Tasks: test-host, build-avr, flash, size
 ├── crates/
 │   └── uno-relay-core/         # #![no_std], platform-independent, host-testable
 │       ├── Cargo.toml
 │       └── src/
 │           ├── lib.rs
+│           ├── ring.rs         # Lock-free SPSC u8 ring buffer (RxRing<128>)
 │           ├── frame.rs        # CRC16-XMODEM + InPlaceFrameDecoder (264 B)
-│           ├── protocol.rs     # EnvelopeRef / CommandRef + postcard/raw dispatch
-│           ├── hd44780.rs      # LcdBus trait + HD44780 init/cmd + 2x16 shadow diff
-│           ├── display.rs      # 16x2 UX formatter, word-wrap, hex preview, pager
-│           └── ring.rs         # Lock-free single-producer/single-consumer u8 ring buffer
+│           ├── protocol.rs     # EnvelopeRef / CommandRef + strict postcard/raw dispatch
+│           ├── hd44780.rs      # LcdBus trait + 4-bit HD44780 init + 2×16 shadow diff
+│           └── display.rs      # 16×2 formatter, \n split, 16-col hard-wrap, vertical scroll, ~1 s Ping overlay
 └── firmware/
     └── uno-lcd-firmware/       # AVR binary (#![no_std], #![no_main])
         ├── .cargo/
         │   └── config.toml     # target = "avr-none", -C target-cpu=atmega328p, build-std=["core"]
         ├── Ravedude.toml       # board = "uno", open-console = false (or 57600)
-        ├── Cargo.toml          # features: ["lcd-parallel" (default), "lcd-i2c", "gpio-control"]
+        ├── Cargo.toml          # 4-bit parallel LCD only
         └── src/
-            ├── main.rs         # Init, Timer tick, main event loop
-            ├── uart.rs         # USART0 config (U2X0=1, UBRR0=34) + USART_RX ISR
-            ├── lcd_parallel.rs # LcdBus impl for 4-bit GPIO (D8, D9, D4..D7)
-            ├── lcd_i2c.rs      # LcdBus impl for PCF8574 over TWI (feature = "lcd-i2c")
-            └── gpio.rs         # Allowlisted SetPin / SetPwm executor
+            ├── main.rs         # Init, 1 ms Timer tick, RX drain & display tick loop
+            ├── uart.rs         # Hardware USART0 (U2X0=1, UBRR0=34) + USART_RX ISR
+            └── lcd_parallel.rs # LcdBus impl for 4-bit GPIO (D8, D9, D4–D7)
 ```
 
 ---
@@ -301,60 +290,72 @@ uno-lcd-relay/
 
 | Component | Allocation | Size (Bytes) | Notes |
 |---|---|---|---|
-| `RX_RING` (`RxRing<128>`) | `static` (`.bss`) | 134 | 128 B data + `head`, `tail`, `overruns`, `framing_errs` |
+| `RX_RING` (`RxRing<128>`) | `static` (`.bss`) | 134 | 128 B ring + `head`, `tail`, `overruns`, `framing_errs` |
 | `InPlaceFrameDecoder` | `static` / `main` | 268 | 264 B frame buffer + `len: u16`, `overflow: bool` |
-| `Hd44780` shadow buffer | `main` | 34 | 32 B (`[[u8; 16]; 2]`) + cursor/state |
-| `DisplayState` (next frame + pager) | `main` | 108 | 32 B target buffer + 64 B long-text scroll buffer + counters |
-| `Timer` tick + stats | `static` | 16 | `millis: u32`, `rx_frames: u16`, `crc_errs: u16`, etc. |
-| Peripheral handles (`arduino-hal`) | `main` | ~24 | Zero-sized pin types + minimal TWI/timer state |
-| **Subtotal Static + Main State** | | **~584 B** | **28.5% of 2 KB SRAM** |
-| Call stack + `USART_RX` ISR frame | Stack | ~350–500 B | Borrowed `EnvelopeRef` (~10 B), no large stack arrays |
-| **Total Estimated Peak SRAM** | | **~950–1,100 B** | **~950+ B safety headroom (~46–54% free)** |
+| `Hd44780` shadow buffer | `main` | 34 | 32 B (`[[u8; 16]; 2]`) + cursor tracking |
+| `DisplayState` (viewport + vertical scroll + Ping overlay) | `main` | ~320 | 32 B target viewport + 256 B wrapped/sanitized line storage (up to 16×16) + line offsets, scroll timer, and ~1 s Ping overlay timer |
+| `Timer` tick + telemetry counters | `static` | 16 | `millis: u32`, `rx_frames: u16`, `crc_errs: u16`, `overflows: u16` |
+| Peripheral handles (`arduino-hal`) | `main` | ~16 | Zero-sized GPIO pin types + Timer/USART handles |
+| **Subtotal Static + Main State** | | **~788 B** | **38.5% of 2 KB SRAM** |
+| Call stack + `USART_RX` ISR frame | Stack | ~350–450 B | Borrowed `EnvelopeRef` (~10 B); no large stack temporaries |
+| **Total Estimated Peak SRAM** | | **~1,140–1,240 B** | **~800+ B safety headroom (~40–44% free)** |
 
-*(Note: If `lcd-i2c` is enabled, increase `RX_RING` to 256 B; total peak SRAM remains ~1,200 B, leaving >800 B headroom.)*
+*(If even more SRAM headroom is desired, capping stored scroll text at 160 B / 10 lines saves 96 B immediately.)*
 
 ### 8.2 Flash Budget (Total Hardware Flash: 32,256 Bytes after 512 B Optiboot)
 
-| Component | Estimated Flash (opt-level="s", LTO) |
+| Component | Estimated Flash (`opt-level = "s"`, LTO) |
 |---|---|
-| Vector table + AVR startup + `avr-hal` GPIO/USART/Timer | ~2.0–3.0 KB |
-| `uno-relay-core` (CRC16, in-place COBS, ring, HD44780, formatter) | ~2.5–3.5 KB |
+| Vector table + AVR startup + `avr-hal` GPIO/USART0/Timer | ~2.0–2.8 KB |
+| `uno-relay-core` (CRC16, in-place COBS, ring, HD44780 4-bit, formatter, vertical scroll) | ~2.5–3.5 KB |
 | Postcard + Serde `Deserialize` (or ~0.5 KB hand-rolled decoder) | ~3.0–5.5 KB |
-| `lcd-i2c` (TWI) + `gpio-control` (optional features) | ~1.0–2.0 KB |
-| **Total Estimated Flash** | **~8.5–14.0 KB (26–43% of 32 KB)** |
+| **Total Estimated Flash** | **~7.5–11.8 KB (23–37% of 32 KB)** |
 
-Verify actual `.text`/`.data`/`.bss` sizes after every milestone with `avr-size -C --mcu=atmega328p <elf>`.
+Verify `.text`/`.data`/`.bss` after every milestone using `avr-size -C --mcu=atmega328p <elf>`.
 
 ---
 
 ## 9. Testing & Verification Plan
 
 ### 9.1 Host-Side Unit & Integration Tests (`cargo test -p uno-relay-core`)
-Runs natively on the developer machine without AVR hardware:
-1. **Protocol Compatibility Golden Tests:**
+Runs natively on the host with zero AVR hardware required:
+1. **Protocol Compatibility Golden Tests (`esp8266-rs/crates/protocol`):**
    - Verify `crc16_xmodem(b"123456789") == 0x31C3`.
-   - Embed exact encoded frame bytes generated by `esp8266-rs/crates/protocol` for `Ping`, `SetPin`, `SetPwm`, `Text("HELLO")`, `RawBytes(&[0, 1, 255])`, and raw `curl` strings (`"hello"`, empty `""`, 256-byte max payload).
-   - Verify in-place COBS decoding matches `esp8266-rs`'s `decode_frame` across all edge cases (all-zero payload, 254/255-byte non-zero runs, trailing `0x00`, missing `0x00`).
+   - Embed golden encoded frames generated by `esp8266-rs/crates/protocol` for `Ping`, `SetPin`, `SetPwm`, `Text("HELLO")`, `Text("")`, `RawBytes(&[0, 1, 255])`, and raw `curl` payloads (`"hello"`, empty `""`, 256-byte max payload).
+   - Verify in-place COBS decoding matches `esp8266-rs` across all edge cases (all-zero payload, 254/255-byte non-zero runs, trailing `0x00`, missing `0x00`).
 2. **Noise & Resynchronization Tests:**
-   - Prepend simulated 74880-baud boot garbage (random bytes including `0x00` and `0xFF`), truncated frames, flipped bits, and >264-byte overflow streams before valid frames; assert zero panics and 100% recovery on the subsequent valid frame.
+   - Prepend simulated 74880-baud UART0 boot garbage (random bytes including `0x00` and `0xFF`), truncated frames, bit-flips, and >264-byte overflow streams before valid frames; assert zero panics and 100% recovery on the next valid frame.
 3. **Postcard vs. Raw `curl` Disambiguation Tests:**
-   - Confirm raw ASCII starting with `0x01` + extra bytes falls back to `RawCurl` (not misparsed as a valid `Envelope`).
-4. **HD44780 Mock Bus Tests:**
-   - Implement a `MockLcdBus` recording every nibble, `RS` state, and delay; verify the exact datasheet 4-bit init sequence (`0x03`, `0x03`, `0x03`, `0x02`, `0x28`, `0x08`, `0x01` + ≥2 ms delay, `0x06`, `0x0C`) and verify shadow-buffer diffing writes only changed cells.
-5. **16×2 Formatter Tests:**
-   - Word-wrapping boundaries (15/16/17-char words), `\n` handling, non-ASCII sanitization, >32-char paging/truncation, binary hex formatting.
+   - Confirm raw text starting with `0x01` followed by trailing bytes falls back to `RawCurl` rather than misparsing as an `Envelope`.
+4. **HD44780 Mock Bus & Shadow-Buffer Tests:**
+   - Use a `MockLcdBus` recording every nibble, `RS`, and delay; verify the exact 4-bit init sequence (`0x03`, `0x03`, `0x03`, `0x02`, `0x28`, `0x08`, `0x01` + ≥2 ms delay, `0x06`, `0x0C`).
+   - Verify row 0 writes target DDRAM `0x00–0x0F` (`0x80 | col`) and row 1 writes target DDRAM `0x40–0x4F` (`0xC0 | col`).
+   - Verify shadow-buffer diffing writes only changed cells and never emits `0x01` (Clear Display) on routine updates or scroll steps.
+5. **16×2 Layout, Wrapping, Scroll & Command Tests:**
+   - `\n` splitting and 16-column hard-wrapping (15/16/17/32/33-char inputs, consecutive `\n`, trailing `\n`).
+   - Static display for ≤ 2 lines; vertical running scroll for > 2 lines (2-line viewport advancing 1 line per ~1.5 s, start/end pause, wrap-around to line 0).
+   - Empty `Text("")` / empty raw payload clears display / returns to idle status.
+   - `Ping` displays status/heartbeat for ~1 s and then restores prior content (or idle).
+   - Non-printable `RawBytes` / raw `curl` renders hex preview; `SetPin`/`SetPwm` renders non-actuated label (or is ignored) without error.
 6. **Ring Buffer Tests:**
-   - Wraparound, full/empty conditions, overrun counter saturation.
+   - Wraparound at 128 bytes, empty/full boundary behavior, overrun counter saturation.
 
-### 9.2 Staged Hardware Verification Plan (Arduino Uno R3 + 1602 + ESP8266)
-1. **Stage 1 — Toolchain & Blink:** Flash minimal `avr-none` blink firmware to Uno via `ravedude`; verify `avr-size` output and D13 LED blink rate (confirms 16 MHz fuse/clock assumptions).
-2. **Stage 2 — Standalone LCD Bring-Up:** Wire 1602 LCD + 10 kΩ contrast pot; verify boot banner (`ESP-UNO RELAY` / `READY 57600 8N1`), contrast legibility, and zero flicker on 1 Hz counter updates.
-3. **Stage 3 — PC-to-Uno UART Verification:** Disconnect ESP; send pre-encoded COBS frames over the Uno's USB-serial port at `57600 8N1` from a small host script (or `esp8266-rs` protocol encoder) covering `Ping`, `Text`, `RawBytes`, `curl`-style raw text, and intentional garbage; verify LCD output and zero dropped frames on rapid 10-frame bursts.
-4. **Stage 4 — ESP8266 End-to-End Integration:** Wire ESP8266 **UART1 (`GPIO2`)** → level-shifter/isolation jumper → Uno `D0` (`PD0`) + common GND.
-   - Send `curl -X POST --data-binary 'Hello Uno!' http://<esp-ip>/relay` → verify display.
-   - Run `esp8266-rs` TUI (`--ping`, `--text "Line 1\nLine 2"`, long 60-char text, `--set-pin 13 true`) → verify display and D13 LED.
-   - Reboot ESP8266 while Uno is running (and test on ESP8266 UART0 as well) → verify boot noise is silently rejected and next relay frame displays cleanly.
-5. **Stage 5 — Soak Test:** Send 500 back-to-back `/relay` requests over LAN; verify `overruns == 0`, `crc_errs == 0`, and stable LCD rendering with no memory corruption or resets.
+### 9.2 Staged Hardware Verification Checklist (Uno R3 + 1602 + ESP8266)
+1. **Stage 1 — Toolchain & Blink:** Flash minimal `avr-none` blink firmware over USB via `ravedude`; verify `avr-size` and 1 Hz `D13` blink rate (confirms 16 MHz clock).
+2. **Stage 2 — Standalone 1602 Bring-Up (4-Bit Parallel):**
+   - Wire 1602 pins 1–16 per §4.1 (Uno 5 V rail, 10 kΩ contrast pot on `VO`, optional 220 Ω on pin 15/`A`, `RW` to `GND`, `RS`=`D8`, `E`=`D9`, `D4–D7`=`D4–D7`).
+   - Verify crisp boot banner (`UNO LCD RELAY` / `READY 57600 8N1`), adjust contrast pot, and confirm flicker-free updates across both independent DDRAM rows.
+3. **Stage 3 — PC-to-Uno UART Verification:**
+   - Keep ESP disconnected; send golden COBS+CRC16 frames over the Uno's USB-serial port at `57600 8N1` covering `Ping`, short `Text`, multi-line/long `Text` (>32 chars), empty `Text`, `RawBytes` (printable and binary), `SetPin`/`SetPwm`, raw `curl` strings, and intentional garbage.
+   - Verify vertical scroll cadence (~1.5 s/line with start/end pause), ~1 s `Ping` heartbeat, and zero dropped frames on rapid 10-frame bursts.
+4. **Stage 4 — ESP8266 End-to-End Integration:**
+   - Power ESP8266 from its own **3.3 V ≥ 500 mA supply** (not Uno 3.3 V) and tie **common GND**.
+   - Wire ESP8266 **UART1 TX (`GPIO2`)** → flash-isolation jumper (+ recommended Schottky diode or `74AHCT125`/`BSS138` level shifter) → Uno `D0` (`PD0`).
+   - Test `curl -X POST --data-binary 'Hello Uno!' http://<esp-ip>/relay` → static display.
+   - Test `curl -X POST --data-binary '' http://<esp-ip>/relay` → clears to blank / idle.
+   - Test `esp8266-rs` TUI (`--ping`, `--text "Line 1\nLine 2"`, long 80-char text, `--set-pin 13 true`) → verify ~1 s Ping status, vertical scroll, and non-actuated `SetPin` handling.
+   - Open flash-isolation jumper, re-flash Uno over USB, close jumper; also reboot ESP8266 (and optionally test UART0 `GPIO1`) to confirm boot noise is silently rejected.
+5. **Stage 5 — Soak Test:** Send 500 back-to-back `/relay` requests over Wi-Fi; confirm `overruns == 0`, `crc_errs == 0`, and stable LCD rendering with no resets or display corruption.
 
 ---
 
@@ -362,35 +363,25 @@ Runs natively on the developer machine without AVR hardware:
 
 | Milestone | Scope | Exit Criteria |
 |---|---|---|
-| **M1: Toolchain & Blink** | Initialize repo, `rust-toolchain.toml`, `.cargo/config.toml`, `flake.nix`/`justfile`, `avr-hal` pin, blink D13. | `cargo build --release` produces ELF; `ravedude` flashes Uno; `avr-size` verified; `postcard` on `avr-none` compile-tested. |
-| **M2: `uno-relay-core` + Host Tests** | Implement `ring.rs`, in-place `frame.rs`, `protocol.rs`, `hd44780.rs`, `display.rs` + full host test suite with `esp8266-rs` golden vectors. | `cargo test -p uno-relay-core` passes 100% on host with noise/overflow/mock-LCD coverage. |
-| **M3: LCD Driver on Hardware** | Implement `lcd_parallel.rs` (and `lcd_i2c.rs` if chosen); display boot screen and test pattern on physical 1602. | Crisp, flicker-free 2×16 rendering on Uno R3. |
-| **M4: Interrupt-Driven UART + Frame Loop** | Implement `uart.rs` (`U2X0=1, UBRR0=34`, `USART_RX` ISR) and wire main loop to `uno-relay-core`. | Passes Stage 3 (PC-to-Uno burst test at 57600) with zero dropped bytes. |
-| **M5: ESP8266 Integration & Polish** | Integrate with `esp8266-rs` UART1, add `SetPin`/`SetPwm` allowlist, long-text paging, and soak test. | Passes Stage 4 & Stage 5; SRAM/Flash budgets documented in `README.md`. |
+| **M1: Toolchain & Blink** | Initialize workspace, `rust-toolchain.toml`, `firmware/.cargo/config.toml`, `flake.nix`/`justfile`, pinned `avr-hal`, blink `D13`. | `cargo build --release` builds ELF; `ravedude` flashes Uno; `avr-size` checked; `postcard` on `avr-none` compile-tested. |
+| **M2: `uno-relay-core` + Host Tests** | Implement `ring.rs`, in-place `frame.rs`, `protocol.rs`, `hd44780.rs` (4-bit + 2×16 shadow diff), `display.rs` (`\n` split, 16-col hard-wrap, vertical scroll, ~1 s Ping, display-only commands) + host test suite with `esp8266-rs` golden vectors. | `cargo test -p uno-relay-core` passes 100% on host with noise, overflow, wrapping, scroll, and mock-LCD coverage. |
+| **M3: 4-Bit Parallel LCD Bring-Up** | Implement `lcd_parallel.rs` (`D8`, `D9`, `D4–D7`); render boot screen and multi-line vertical scroll test pattern on physical 1602. | Crisp, flicker-free 2×16 rendering on Uno R3 powered from Uno 5 V rail. |
+| **M4: Hardware USART0 RX + Event Loop** | Implement `uart.rs` (`U2X0=1, UBRR0=34`, `USART_RX` ISR) and wire 1 ms Timer tick + `uno-relay-core` event loop. | Passes Stage 3 (PC-to-Uno `57600 8N1` burst & garbage test) with zero dropped bytes. |
+| **M5: ESP8266 End-to-End & Soak Test** | Wire ESP8266 UART1 (`GPIO2`) with dedicated 3.3 V ≥ 500 mA supply, common GND, and flash-isolation jumper; run Stage 4 & Stage 5; document wiring and final Flash/SRAM numbers in `README.md`. | Passes Stage 4 & Stage 5 with `overruns == 0`, `crc_errs == 0`. |
 
 ---
 
-## 11. Decisions and remaining questions
+## 11. Resolved Decisions & Minor Remaining Choices
 
-Answered (2026-12-31):
+### Resolved Decisions
+1. **LCD Hardware & Power:** 16-pin 1602 HD44780 in **4-bit parallel mode only** (`RS`, `E`, `D4–D7`; `RW` tied to `GND`). No I2C backpack and no 74HC595. Powered from the Uno 5 V rail (logic ~2 mA + backlight ~10–20 mA, optional 220 Ω resistor on pin 15/`A`, 10 kΩ contrast pot on `VO`).
+2. **System Roles & Flashing:** ESP8266 is solely a Wi-Fi-to-UART bridge (`POST /relay` from TUI postcard `Envelope` or `curl` raw text → COBS+CRC16 at `57600 8N1` on UART1 TX `GPIO2`, with UART0 also supported). Uno is a **display-only receiver** (no return link), flashed over USB via its bootloader with a jumper/switch isolating ESP TX from `PD0`. Hardware **USART0 RX (`PD0`)** with `U2X0=1, UBRR0=34` is used; no software UART.
+3. **Electrical & Power:** ESP8266 uses its own **3.3 V ≥ 500 mA supply** (not Uno 3.3 V) with common GND. Direct 3.3 V → 5 V bench wiring works ($V_{IH} = 3.0\text{ V}$); a Schottky diode or `74AHCT125`/`BSS138` level shifter is recommended for noise margin and back-powering protection.
+4. **Display Layout & Scrolling:** Independent 16-char DDRAM rows (`0x00–0x0F`, `0x40–0x4F`) backed by a 32-byte shadow buffer. Split on `\n`, hard-wrap to 16 columns. Static for ≤ 2 lines; **vertical running scroll** (2-line viewport advancing 1 line every ~1.5 s, looping with a short pause at start/end) for longer text. Optional per-row horizontal marquee ticker noted as a non-default toggle. Empty `Text` clears the screen / returns to idle.
+5. **Command Scope & Testing:** Display-only (`Text` and raw payloads shown, non-printable as hex preview; `Ping` shows a brief ~1 s status/heartbeat; `SetPin`/`SetPwm` not actuated). Pure-Rust AVR toolchain (`avr-none`, nightly `build-std`, pinned `avr-hal`/`avr-device`, `avr-gcc`, `ravedude`/`avrdude`) and host-tested `uno-relay-core` with golden frames from `esp8266-rs/crates/protocol`.
 
-1. **LCD:** 16-pin 1602, 4-bit parallel; no I2C, no 74HC595.
-2. **Role:** ESP is only a Wi-Fi-to-UART bridge; the Uno is display-only and is
-   flashed over USB with the ESP TX line isolated during flashing.
-3. **Long text:** running horizontal scroll (marquee).
-4. **Input path:** text is sent over Wi-Fi to the ESP (`POST /relay`, TUI wraps
-   postcard `Envelope`; curl can send raw text), then COBS+CRC over UART to the
-   Uno.
-
-Remaining small questions (use defaults if no preference):
-
-- **Scroll details:** propose 2-row 32-char window scrolling one column per
-  ~250 ms, 1 s pause at start/end, looping; single-line marquee instead?
-- **Level shifting:** is a Schottky diode (BAT54/1N5819) or 74AHCT125/BSS138 on
-  hand for the ESP TX (3.3 V) -> Uno RX (5 V) line, or document the minimal
-  bench wiring?
-- **ESP output pin:** confirm ESP8266 UART1 TX (GPIO2) into Uno D0/PD0 (clean,
-  no boot noise) rather than UART0 GPIO1.
-- **Ping / raw / commands:** defaults are Ping shows a brief status, raw
-  payloads show as text (hex preview if non-printable), SetPin/SetPwm are not
-  actuated.
+### Minor Remaining Choices (Defaults Applied Unless Changed)
+- **Empty `Text` behavior:** Default to returning to the idle status banner (`UNO LCD RELAY` / `READY 57600 8N1`), or clear to a blank screen if preferred.
+- **`SetPin` / `SetPwm` display:** Default to showing a brief non-actuated label (e.g., `PIN D13 HI (RO)`) vs. silently ignoring those frames.
+- **Bench level-shifter part:** Confirm whether a Schottky diode (`BAT54`/`1N5819`), `74AHCT125`, or `BSS138` module is on hand for the ESP TX → Uno `PD0` line, or start with direct bench wiring + flash-isolation jumper.
+- **Optional horizontal marquee toggle:** Leave unimplemented in M1–M5 unless explicitly wanted as a compile-time feature flag.
