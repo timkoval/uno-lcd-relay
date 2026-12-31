@@ -202,15 +202,13 @@ fn golden_text_frames_render_and_empty_returns_to_idle() {
     harness.feed(TEXT_HELLO_AGAIN_SEQ10_FRAME);
     assert_rows(&harness.display, "HELLO-AGAIN     ", "                ");
 
-    // Multi-line (>2 lines) enters vertical scroll.
+    // Multi-line (>2 lines) flattens into a static two-line view when it fits.
     harness.feed(TEXT_MULTILINE_SEQ8_FRAME);
     assert_eq!(harness.display.line_count(), 3);
-    assert_rows(&harness.display, "Line 1          ", "Line 2          ");
-    harness.display.tick(2999);
-    assert_eq!(harness.display.scroll_top(), 0);
-    harness.display.tick(1);
-    assert_eq!(harness.display.scroll_top(), 1);
-    assert_rows(&harness.display, "Line 2          ", "Line 3          ");
+    assert_rows(&harness.display, "Line 1 Line 2   ", "Line 3          ");
+    harness.display.tick(5000);
+    assert_eq!(harness.display.ticker_offset(), 0);
+    assert_rows(&harness.display, "Line 1 Line 2   ", "Line 3          ");
 
     harness.feed(TEXT_EMPTY_SEQ6_FRAME);
     assert!(harness.display.is_idle());
@@ -271,7 +269,7 @@ fn golden_max_256_byte_raw_payload_and_long_text_scroll() {
     assert_eq!(payloads[0].len(), 256);
     assert!(payloads[0].iter().all(|&b| b == b'A'));
     assert_eq!(harness.display.line_count(), 16);
-    assert_rows(&harness.display, "AAAAAAAAAAAAAAAA", "AAAAAAAAAAAAAAAA");
+    assert_rows(&harness.display, "AAAAAAAAAAAAAAAA", " AAAAAAAAAAAAAAA");
     assert_eq!(harness.decoder.frames_ok(), 1);
     assert_eq!(harness.decoder.total_errors(), 0);
     assert_eq!(harness.decoder.overflows(), 0);
@@ -279,7 +277,7 @@ fn golden_max_256_byte_raw_payload_and_long_text_scroll() {
     // Text length 64, seq 300 (multi-byte postcard varint): four 16-char lines.
     harness.feed(TEXT64_SEQ300_FRAME);
     assert_eq!(harness.display.line_count(), 4);
-    assert_rows(&harness.display, "xxxxxxxxxxxxxxxx", "xxxxxxxxxxxxxxxx");
+    assert_rows(&harness.display, "xxxxxxxxxxxxxxxx", " xxxxxxxxxxxxxxx");
     assert_eq!(harness.decoder.frames_ok(), 2);
 }
 
@@ -329,7 +327,7 @@ fn end_to_end_frame_to_hd44780_render_uses_shadow_diff_and_no_clear() {
     let writes = bus.take_writes();
     RecordingBus::assert_no_clear(&writes);
     assert_eq!(lcd.shadow(), &viewport);
-    assert_rows(&harness.display, "Line 2          ", "Line 3          ");
+    assert_rows(&harness.display, "Line 1 Line 2   ", "Line 3          ");
 
     // A raw binary payload updates both rows without clearing the display.
     harness.feed(RAW_BINARY24_FRAME);
