@@ -25,13 +25,38 @@ This document specifies a new, standalone bare-metal Rust firmware repository (`
 |---|---|---|
 | **Language / Toolchain** | Pure Rust (`avr-none`, `-C target-cpu=atmega328p`, nightly + `-Z build-std=core`, `avr-gcc` linker) | Official upstream Tier 3 target; no custom `rustc` fork required. |
 | **HAL / PAC** | `avr-hal` (`arduino-hal` / `atmega-hal` pinned git rev) + `avr-device` (`0.9.x`) + `embedded-hal` `1.0` | Active ecosystem with `embedded-hal 1.0` support; direct register access for `USART_RX` ISR. |
-| **UART Link** | **Hardware USART0 (`PD0` RX)** with `U2X0=1, UBRR0=34` (`-0.79%` error) + `USART_RX` ISR ring buffer + flash-isolation jumper/switch | Reliable continuous 57600-baud reception; software UART at 57600 on 16 MHz AVR is fragile under interrupts/delays. |
+| **UART Link** | **Hardware USART0 (`PD0` RX)** with `U2X0=1, UBRR0=34` (`-0.79%` error) + `USART_RX` ISR ring buffer + flash-isolation jumper/switch | Reliable continuous 57600-baud reception; the ESP is only a TX bridge and is isolated while USB-flashing the Uno. |
 | **ESP8266 TX Source** | **ESP8266 UART1 TX (`GPIO2`)** (already active in `esp8266-rs`) | Dedicated 57600 relay stream with zero ROM boot noise; decoder still tolerates UART0 boot noise. |
-| **LCD Interface** | Pure-Rust HD44780 driver over an internal `LcdBus` trait: **4-bit parallel (6 GPIO)** default, **I2C PCF8574 (2 pins)** feature-flagged | Zero external driver version conflicts, 100% host-testable via mock bus, supports both bare 1602 and I2C backpacks. |
+| **LCD Interface** | Pure-Rust HD44780 driver over an internal `LcdBus` trait: **4-bit parallel (6 GPIO)** only | 16-pin 1602 confirmed; no I2C backpack, no 74HC595 needed; 100% host-testable via mock bus. |
 | **SRAM Optimization** | **In-place COBS decode** inside a single 264-byte frame buffer + **zero-copy borrowed** `EnvelopeRef<'a>` decoding | Cuts decoding SRAM from ~910 B (naive copy) to ~274 B — critical inside 2,048 B total SRAM. |
 | **Repository Layout** | Cargo workspace with a host-testable `#![no_std]` `relay-core` library crate + `uno-firmware` AVR binary crate | Runs `cargo test` natively on `x86_64` host for protocol, wrapping, LCD state machine, and fuzz/noise tests. |
 
 ---
+
+## 1.1 Resolved decisions (2026-12-31)
+
+1. **LCD module:** 16-pin HD44780-compatible 1602, driven in **4-bit parallel**
+   (RS, E, D4-D7; RW tied to GND). No I2C backpack and **no 74HC595** are
+   needed on the Uno R3; the shift-register and I2C bus backends are out of
+   scope (kept only as future options).
+2. **Roles:** The ESP8266 is only a Wi-Fi-to-UART bridge. Text is sent over
+   Wi-Fi to the ESP (`POST /relay` from the TUI or curl), the ESP emits the
+   COBS + CRC-16 frame over its UART, and the Uno is a **display-only
+   receiver**: it decodes the frame and postcard payload and renders the text
+   on the 1602. There is no Uno-to-ESP return path.
+3. **Flashing the Uno:** Over USB via the onboard bootloader (ravedude /
+   avrdude). Since the ESP's TX shares `PD0` with the Uno USB-serial bridge,
+   isolate the ESP TX line with a jumper/switch (or unplug it) while flashing;
+   the ESP is not involved in flashing the Uno. Keep hardware USART0 at 57600.
+4. **Long text:** Use a **running horizontal scroll (marquee)** for text that
+   does not fit the 32-character 2x16 window instead of paging/truncation.
+   Proposed default: wrap to a 2-row 32-column window; step one column left
+   every ~250 ms with a ~1 s pause at the start and end, looping while the
+   message is current. Short text (<= 32 chars) is shown statically.
+5. **Command scope:** The Uno is display-only. `Text` (and raw `curl` text)
+   are displayed; `Ping` can show a brief status/heartbeat; `SetPin`/`SetPwm`
+   are not actuated (rendered as a short label or ignored) unless requested
+   later.
 
 ## 2. Rust-on-AVR Toolchain Feasibility & Ecosystem Verification
 
@@ -223,7 +248,7 @@ A 16×2 LCD has **32 visible characters** (`Row 0: 0..16`, `Row 1: 0..16`).
 - **Character sanitization:** HD44780 ROM (A00) supports standard printable ASCII `0x20..=0x7E`. Map `\r` (ignore), `\n` (advance to row 1), `\t` (single space), and non-ASCII/control bytes to `?` (or `.` in hex view).
 - **Line wrapping:** Split on explicit `\n` first; otherwise word-wrap at the last space within columns `0..=16` (falling back to hard wrap at column 16 if a single word exceeds 16 chars).
 - **Messages > 32 chars (`Text` up to 64 chars):**
-  - **Phase 1 (MVP):** Truncate at 31 chars + `>` indicator at `[1][15]`, or hold a 64-byte text buffer and **page-flip** every ~2.5 s (`chars 0..32` ↔ `chars 32..64`) using a `Timer0`/`Timer1` 1 ms tick.
+  - **Running horizontal scroll (marquee):** Hold up to 64 chars and scroll a 2-row 32-column window left one column every ~250 ms with a ~1 s pause at the start and end, looping while the message is current. This is driven by the 1 ms Timer0/Timer1 tick and a diffed shadow-buffer redraw (never Clear Display during scrolling).
   - **Explicit clear:** Sending an empty `Text("")` or `curl --data-binary ''` clears the display to blank (or returns to the idle status screen).
 
 ### 6.3 Safe `SetPin` / `SetPwm` Allowlist
@@ -345,12 +370,27 @@ Runs natively on the developer machine without AVR hardware:
 
 ---
 
-## 11. Open Questions for the User
+## 11. Decisions and remaining questions
 
-Before starting implementation, please clarify the following hardware and UX preferences:
+Answered (2026-12-31):
 
-1. **1602 LCD Module Type:** Does your 1602 LCD have a **bare 16-pin header** (4-bit parallel, 6 GPIOs + 10 kΩ contrast pot) or a soldered **I2C PCF8574 backpack** (2 pins, `A4`/`A5`)?
-2. **Flashing Workflow vs. Baud Rate:** Are you comfortable using a **jumper/switch on the ESP→`D0` wire** (or ICSP) when flashing the Uno so we can keep Hardware USART0 at `57600`, or do you prefer keeping USB flashing completely hands-free (which would mean lowering ESP `uart_baud` to `9600`–`19200` and using a software UART on `D2`)?
-3. **3.3 V → 5 V Level Shifting:** Do you have a level shifter (`74AHCT125` / BSS138) or Schottky diode on hand, or should the wiring guide document the minimal bench wiring vs. recommended buffer?
-4. **Long Text (> 32 chars) & `SetPin`/`SetPwm` Scope:** For `Text` messages longer than 32 characters (up to 64), do you prefer **timed 2-page flipping** (every ~2.5 s) or simple **truncation with `>`**? And should `SetPin`/`SetPwm` actually drive allowlisted Uno GPIO/PWM pins in M5, or only display the command on the LCD?
-5. **ESP8266 Wire Source:** Confirm you will wire from **ESP8266 UART1 TX (`GPIO2`)** (recommended, noise-free) rather than UART0 (`GPIO1`).
+1. **LCD:** 16-pin 1602, 4-bit parallel; no I2C, no 74HC595.
+2. **Role:** ESP is only a Wi-Fi-to-UART bridge; the Uno is display-only and is
+   flashed over USB with the ESP TX line isolated during flashing.
+3. **Long text:** running horizontal scroll (marquee).
+4. **Input path:** text is sent over Wi-Fi to the ESP (`POST /relay`, TUI wraps
+   postcard `Envelope`; curl can send raw text), then COBS+CRC over UART to the
+   Uno.
+
+Remaining small questions (use defaults if no preference):
+
+- **Scroll details:** propose 2-row 32-char window scrolling one column per
+  ~250 ms, 1 s pause at start/end, looping; single-line marquee instead?
+- **Level shifting:** is a Schottky diode (BAT54/1N5819) or 74AHCT125/BSS138 on
+  hand for the ESP TX (3.3 V) -> Uno RX (5 V) line, or document the minimal
+  bench wiring?
+- **ESP output pin:** confirm ESP8266 UART1 TX (GPIO2) into Uno D0/PD0 (clean,
+  no boot noise) rather than UART0 GPIO1.
+- **Ping / raw / commands:** defaults are Ping shows a brief status, raw
+  payloads show as text (hex preview if non-printable), SetPin/SetPwm are not
+  actuated.
