@@ -1,0 +1,462 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Uno R3 + 1602 LCD + ESP8266 — Wiring</title>
+<style>
+  :root {
+    --bg: #f4f6f8; --panel: #ffffff; --ink: #18222d; --muted: #5b6b7a; --line: #d7dee5;
+    --teal: #0d7d7a; --teal-dark: #0a5e5c; --red: #d62839; --black: #222b33; --amber: #d98a00;
+    --green: #1f8a4c; --purple: #7a3fb5; --blue: #1f6fd1; --brown: #b5651d;
+    --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+    --sans: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: var(--sans); background: var(--bg); color: var(--ink); line-height: 1.5; }
+  header { padding: 26px 32px 18px; background: #102028; color: #eaf2f5; }
+  header h1 { margin: 0 0 6px; font-size: 1.5rem; font-weight: 700; letter-spacing: -0.01em; }
+  header p { margin: 0; color: #a9c0c9; max-width: 1020px; }
+  .badges { margin-top: 12px; display: flex; flex-wrap: wrap; gap: 8px; }
+  .badge { font-family: var(--mono); font-size: 0.78rem; background: #1c3540; color: #cfe6ee; border: 1px solid #2c4a57; padding: 3px 8px; border-radius: 999px; }
+  main { max-width: 1280px; margin: 0 auto; padding: 22px 22px 56px; display: grid; gap: 20px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 20px; box-shadow: 0 1px 2px rgba(16,32,40,.05); }
+  .card h2 { margin: 0 0 10px; font-size: 1.08rem; font-weight: 700; }
+  .hint { color: var(--muted); font-size: 0.9rem; margin: 4px 0 12px; }
+  svg { width: 100%; height: auto; display: block; background: #fbfcfd; border: 1px solid var(--line); border-radius: 10px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 10px; font-size: 0.85rem; color: var(--muted); }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .sw { width: 18px; height: 4px; border-radius: 2px; display: inline-block; }
+  table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-size: 0.78rem; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); font-weight: 600; }
+  td code, li code, p code { font-family: var(--mono); font-size: 0.86em; background: #eef2f5; padding: 1px 5px; border-radius: 4px; }
+  tr[data-wire] { cursor: pointer; }
+  tr.hl, tr[data-wire]:hover { background: #eaf6f5; }
+  .wire { transition: stroke-width .12s, filter .12s; }
+  .hlwire { stroke-width: 6 !important; filter: drop-shadow(0 0 4px rgba(13,125,122,.55)); }
+  g[data-wire] { transition: opacity .12s; }
+  g[data-wire].dimmed { opacity: .25; }
+  .warn { border-left: 4px solid var(--amber); background: #fff8e8; padding: 10px 14px; border-radius: 6px; font-size: 0.9rem; margin: 10px 0; }
+  .danger { border-left: 4px solid var(--red); background: #fdeeee; padding: 10px 14px; border-radius: 6px; font-size: 0.9rem; margin: 10px 0; }
+  ol.steps { margin: 6px 0 0; padding-left: 22px; }
+  ol.steps li { margin: 7px 0; }
+  .grid2 { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 20px; }
+  @media (max-width: 980px) { .grid2 { grid-template-columns: 1fr; } }
+  .pin { font-family: var(--mono); }
+  .mini { font-size: 0.82rem; color: var(--muted); margin-top: 8px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Uno R3 + 1602 LCD + ESP8266 — breadboard wiring</h1>
+  <p>Display-only receiver: Wi-Fi text → ESP8266 bridge → UART1 TX GPIO2 @ 57600 8N1 → Uno D0 (USART0 RX) → 16×2 HD44780 LCD in 4-bit parallel mode. Each LCD header pin has its destination labelled directly above it.</p>
+  <div class="badges">
+    <span class="badge">LCD: 16-pin, 4-bit parallel</span>
+    <span class="badge">UART: 57600 8N1, COBS+CRC16+postcard</span>
+    <span class="badge">LCD power: Uno 5 V (~20–50 mA)</span>
+    <span class="badge">ESP power: own 3.3 V ≥500 mA</span>
+  </div>
+</header>
+<main>
+
+  <section class="card">
+    <h2>1602 LCD — every pin and where it goes (front view)</h2>
+    <p class="hint">Header pins run left-to-right along the top edge: Pin&nbsp;1 (VSS) on the left … Pin&nbsp;16 (K) on the right. Check the module's own pin-1 mark / silkscreen. Hover a pin group to highlight it.</p>
+    <svg viewBox="0 0 1236 420" role="img" aria-label="1602 LCD front view with 16 header pins and their destinations">
+      <!-- LCD PCB -->
+      <rect x="30" y="92" width="1176" height="312" rx="16" fill="#114d3a" stroke="#0a3a2b" stroke-width="2"/>
+      <circle cx="62" cy="124" r="8" fill="#fbfcfd" stroke="#0a3a2b" stroke-width="2"/>
+      <circle cx="1174" cy="124" r="8" fill="#fbfcfd" stroke="#0a3a2b" stroke-width="2"/>
+      <circle cx="62" cy="372" r="8" fill="#fbfcfd" stroke="#0a3a2b" stroke-width="2"/>
+      <circle cx="1174" cy="372" r="8" fill="#fbfcfd" stroke="#0a3a2b" stroke-width="2"/>
+      <!-- cover PCB top strip behind header cells -->
+      <rect x="66" y="100" width="1096" height="62" rx="8" fill="#0d3d2e" stroke="#1d6b53"/>
+      <!-- screen -->
+      <rect x="268" y="186" width="700" height="164" rx="8" fill="#9bc873" stroke="#4c7a32" stroke-width="3"/>
+      <rect x="284" y="206" width="668" height="124" rx="4" fill="#a8d37c" stroke="#7aa555"/>
+      <text x="308" y="252" fill="#17321b" font-size="34" font-weight="700" font-family="ui-monospace, monospace" letter-spacing="2">ESP-UNO RELAY</text>
+      <text x="308" y="308" fill="#17321b" font-size="34" font-weight="700" font-family="ui-monospace, monospace" letter-spacing="2">READY 57600 8N1</text>
+      <text x="270" y="380" fill="#bfe3d2" font-size="12" font-family="Inter, sans-serif">1602 LCD module (HD44780) — pin 1 = VSS (left) … pin 16 = K (right)</text>
+      <text x="960" y="380" fill="#bfe3d2" font-size="12" font-family="ui-monospace, monospace">16-pin header · 4-bit mode</text>
+      <!-- destination tags + wires + header cells -->
+      <g data-wire="lcd-vss">
+<rect x="70.0" y="16" width="68.0" height="46" rx="8" fill="#222b33"/>
+<text x="104.0" y="45" text-anchor="middle" font-size="10.5" font-weight="700" font-family="ui-monospace, monospace" fill="#ffffff">GND</text>
+<path class="wire" d="M104.0 62 V104" fill="none" stroke="#222b33" stroke-width="3.2"/>
+<rect x="70.0" y="104" width="68.0" height="54" rx="6" fill="#0f1a17" stroke="#222b33" stroke-width="1.6"/>
+<circle cx="83.0" cy="117" r="8" fill="#222b33"/>
+<text x="83.0" y="121" text-anchor="middle" font-size="9.5" font-weight="700" font-family="ui-monospace, monospace" fill="#fff">1</text>
+<text x="110.0" y="146" text-anchor="middle" font-size="15" font-weight="700" font-family="ui-monospace, monospace" fill="#f2fbf7">VSS</text>
+</g>
+<g data-wire="lcd-vdd">
+<rect x="142.0" y="16" width="68.0" height="46" rx="8" fill="#d62839"/>
+<text x="176.0" y="45" text-anchor="middle" font-size="10.5" font-weight="700" font-family="ui-monospace, monospace" fill="#ffffff">5V</text>
+<path class="wire" d="M176.0 62 V104" fill="none" stroke="#d62839" stroke-width="3.2"/>
+<rect x="142.0" y="104" width="68.0" height="54" rx="6" fill="#0f1a17" stroke="#d62839" stroke-width="1.6"/>
+<circle cx="155.0" cy="117" r="8" fill="#d62839"/>
+<text x="155.0" y="121" text-anchor="middle" font-size="9.5" font-weight="700" font-family="ui-monospace, monospace" fill="#fff">2</text>
+<text x="182.0" y="146" text-anchor="middle" font-size="15" font-weight="700" font-family="ui-monospace, monospace" fill="#f2fbf7">VDD</text>
+</g>
+<g data-wire="vo">
+<rect x="214.0" y="16" width="68.0" height="46" rx="8" fill="#1f6fd1"/>
+<text x="248.0" y="35" text-anchor="middle" font-size="10" font-weight="700" font-family="ui-monospace, monospace" fill="#ffffff">10k POT</text>
+<text x="248.0" y="50" text-anchor="middle" font-size="10" font-weight="700" font-family="ui-monospace, monospace" fill="#ffffff">WIPER</text>
+<path class="wire" d="M248.0 62 V104" fill="none" stroke="#1f6fd1" stroke-width="3.2"/>
+<rect x="214.0" y="104" width="68.0" height="54" rx="6" fill="#0f1a17" stroke="#1f6fd1" stroke-width="1.6"/>
+<circle cx="227.0" cy="117" r="8" fill="#1f6fd1"/>
+<text x="227.0" y="121" text-anchor="middle" font-size="9.5" font-weight="700" font-family="ui-monospace, monospace" fill="#fff">3</text>
+<text x="254.0" y="146" text-anchor="middle" font-size="15" font-weight="700" font-family="ui-monospace, monospace" fill="#f2fbf7">VO</text>
+</g>
+<g data-wire="rs">
+<rect x="286.0" y="16" width="68.0" height="46" rx="8" fill="#d98a00"/>
+<text x="320.0" y="45" text-anchor="middle" font-size="10.5" font-weight="700" font-family="ui-monospace, monospace" fill="#ffffff">UNO D8</text>
+<path class="wire" d="M320.0 62 V104" fill="none" stroke="#d98a00" stroke-width="3.2"/>
+<rect x="286.0" y="104" width="68.0" height="54" rx="6" fill="#0f1a17" stroke="#d98a00" stroke-width="1.6"/>
+<circle cx="299.0" cy="117" r="8" fill="#d98a00"/>
+<text x="299.0" y="121" text-anchor="middle" font-size="9.5" font-weight="700" font-family="ui-monospace, monospace" fill="#fff">4</text>
+<text x="326.0" y="146" text-anchor="middle" font-size="15" font-weight="700" font-family="ui-monospace, monospace" fill="#f2fbf7">RS</text>
+</g>
+<g data-wire="lcd-vss">
+<rect x="358.0" y="16" width="68.0" height="46" rx="8" fill="#222b33"/>
+<text x="392.0" y="45" text-anchor="middle" font-size="10.5" font-weight="700" font-family="ui-monospace, monospace" fill="#ffffff">GND</text>
+<path class="wire" d="M392.0 62 V104" fill="none" stroke="#222b33" stroke-width="3.2"/>
+<rect x="358.0" y="104" width="68.0" height="54" rx="6" fill="#0f1a17" stroke="#222b33" stroke-width="1.6"/>
+<circle cx="371.0" cy="117" r="8" fill="#222b33"/>
+<text x="371.0" y="121" text-anchor="middle" font-size="9.5" font-weight="700" font-family="ui-monospace, monospace" fill="#fff">5</text>
+<text x="398.0" y="146" text-anchor="middle" font-size="15" font-weight="700" font-family="ui-monospace, monospace" fill="#f2fbf7">RW</text>
+</g>
+<g data-wire="e">
+<rect x="430.0" y="16" width="68.0" height="46" rx="8" fill="#d98a00"/>
+<text x="464.0" y="45" text-anchor="middle" font-size="10.5" font-weight="700" font-family="ui-monospace, monospace" fill="#ffffff">UNO D9</text>
+<path class="wire" d="M464.0 62 V104" fill="none" stroke="#d98a00" stroke-width="3.2"/>
+<rect x="430.0" y="104" width="68.0" height="54" rx="6" fill="#0f1a17" stroke="#d98a00" stroke-width="1.6"/>
+<circle cx="443.0" cy="117" r="8" fill="#d98a00"/>
+<text x="443.0" y="121" text-anchor="middle" font-size="9.5" font-weight="700" font-family="ui-monospace, monospace" fill="#fff">6</text>
+<text x="470.0" y="146" text-anchor="middle" font-size="15" font-weight="700" font-family="ui-monospace, monospace" fill="#f2fbf7">E</text>
+</g>
+<g data-wire="nc">
+<rect x="502.0" y="16" width="68.0" height="46" rx="8" fill="#eef2f5"/>
+<text x="536.0" y="45" text-anchor="middle" font-size="10.5" font-weight="700" font-family="ui-monospace, monospace" fill="#5b6b7a">NC</text>
+<path class="wire" d="M536.0 62 V104" fill="none" stroke="#c3ccd3" stroke-width="3.2" stroke-dasharray="4 4"/>
+<rect x="502.0" y="104" width="68.0" height="54" rx="6" fill="#1b2429" stroke="#3a454c" stroke-width="1.6"/>
+<circle cx="515.0" cy="117" r="8" fill="#3a454c"/>
+<text x="515.0" y="121" text-anchor="middle" font-size="9.5" font-weight="700" font-family="ui-monospace, monospace" fill="#fff">7</text>
+<text x="542.0" y="146" text-anchor="middle" font-size="15" font-weight="700" font-family="ui-monospace, monospace" fill="#93a3ad">D0</text>
+</g>
+<g data-wire="nc">
+<rect x="574.0" y="16" width="68.0" height="46" rx="8" fill="#eef2f5"/>
+<text x="608.0" y="45" text-anchor="middle" font-size="10.5" font-weight="700" font-family="ui-monospace, monospace" fill="#5b6b7a">NC</text>
+<path class="wire" d="M608.0 62 V104" fill="none" stroke="#c3ccd3" stroke-width="3.2" stroke-dasharray="4 4"/>
+<rect x="574.0" y="104" width="68.0" height="54" rx="6" fill="#1b2429" stroke="#3a454c" stroke-width="1.6"/>
+<circle cx="587.0" cy="117" r="8" fill="#3a454c"/>
+<text x="587.0" y="121" text-anchor="middle" font-size="9.5" font-weight="700" font-family="ui-monospace, monospace" fill="#fff">8</text>
+<text x="614.0" y="146" text-anchor="middle" font-size="15" font-weight="700" font-family="ui-monospace, monospace" fill="#93a3ad">D1</text>
+</g>
+<g data-wire="nc">
+<rect x="646.0" y="16" width="68.0" height="46" rx="8" fill="#eef2f5"/>
+<text x="680.0" y="45" text-anchor="middle" font-size="10.5" font-weight="700" font-family="ui-monospace, monospace" fill="#5b6b7a">NC</text>
+<path class="wire" d="M680.0 62 V104" fill="none" stroke="#c3ccd3" stroke-width="3.2" stroke-dasharray="4 4"/>
+<rect x="646.0" y="104" width="68.0" height="54" rx="6" fill="#1b2429" stroke="#3a454c" stroke-width="1.6"/>
+<circle cx="659.0" cy="117" r="8" fill="#3a454c"/>
+<text x="659.0" y="121" text-anchor="middle" font-size="9.5" font-weight="700" font-family="ui-monospace, monospace" fill="#fff">9</text>
+<text x="686.0" y="146" text-anchor="middle" font-size="15" font-weight="700" font-family="ui-monospace, monospace" fill="#93a3ad">D2</text>
+</g>
+<g data-wire="nc">
+<rect x="718.0" y="16" width="68.0" height="46" rx="8" fill="#eef2f5"/>
+<text x="752.0" y="45" text-anchor="middle" font-size="10.5" font-weight="700" font-family="ui-monospace, monospace" fill="#5b6b7a">NC</text>
+<path class="wire" d="M752.0 62 V104" fill="none" stroke="#c3ccd3" stroke-width="3.2" stroke-dasharray="4 4"/>
+<rect x="718.0" y="104" width="68.0" height="54" rx="6" fill="#1b2429" stroke="#3a454c" stroke-width="1.6"/>
+<circle cx="731.0" cy="117" r="8" fill="#3a454c"/>
+<text x="731.0" y="121" text-anchor="middle" font-size="9.5" font-weight="700" font-family="ui-monospace, monospace" fill="#fff">10</text>
+<text x="758.0" y="146" text-anchor="middle" font-size="15" font-weight="700" font-family="ui-monospace, monospace" fill="#93a3ad">D3</text>
+</g>
+<g data-wire="d4">
+<rect x="790.0" y="16" width="68.0" height="46" rx="8" fill="#1f8a4c"/>
+<text x="824.0" y="45" text-anchor="middle" font-size="10.5" font-weight="700" font-family="ui-monospace, monospace" fill="#ffffff">UNO D4</text>
+<path class="wire" d="M824.0 62 V104" fill="none" stroke="#1f8a4c" stroke-width="3.2"/>
+<rect x="790.0" y="104" width="68.0" height="54" rx="6" fill="#0f1a17" stroke="#1f8a4c" stroke-width="1.6"/>
+<circle cx="803.0" cy="117" r="8" fill="#1f8a4c"/>
+<text x="803.0" y="121" text-anchor="middle" font-size="9.5" font-weight="700" font-family="ui-monospace, monospace" fill="#fff">11</text>
+<text x="830.0" y="146" text-anchor="middle" font-size="15" font-weight="700" font-family="ui-monospace, monospace" fill="#f2fbf7">D4</text>
+</g>
+<g data-wire="d5">
+<rect x="862.0" y="16" width="68.0" height="46" rx="8" fill="#1f8a4c"/>
+<text x="896.0" y="45" text-anchor="middle" font-size="10.5" font-weight="700" font-family="ui-monospace, monospace" fill="#ffffff">UNO D5</text>
+<path class="wire" d="M896.0 62 V104" fill="none" stroke="#1f8a4c" stroke-width="3.2"/>
+<rect x="862.0" y="104" width="68.0" height="54" rx="6" fill="#0f1a17" stroke="#1f8a4c" stroke-width="1.6"/>
+<circle cx="875.0" cy="117" r="8" fill="#1f8a4c"/>
+<text x="875.0" y="121" text-anchor="middle" font-size="9.5" font-weight="700" font-family="ui-monospace, monospace" fill="#fff">12</text>
+<text x="902.0" y="146" text-anchor="middle" font-size="15" font-weight="700" font-family="ui-monospace, monospace" fill="#f2fbf7">D5</text>
+</g>
+<g data-wire="d6">
+<rect x="934.0" y="16" width="68.0" height="46" rx="8" fill="#1f8a4c"/>
+<text x="968.0" y="45" text-anchor="middle" font-size="10.5" font-weight="700" font-family="ui-monospace, monospace" fill="#ffffff">UNO D6</text>
+<path class="wire" d="M968.0 62 V104" fill="none" stroke="#1f8a4c" stroke-width="3.2"/>
+<rect x="934.0" y="104" width="68.0" height="54" rx="6" fill="#0f1a17" stroke="#1f8a4c" stroke-width="1.6"/>
+<circle cx="947.0" cy="117" r="8" fill="#1f8a4c"/>
+<text x="947.0" y="121" text-anchor="middle" font-size="9.5" font-weight="700" font-family="ui-monospace, monospace" fill="#fff">13</text>
+<text x="974.0" y="146" text-anchor="middle" font-size="15" font-weight="700" font-family="ui-monospace, monospace" fill="#f2fbf7">D6</text>
+</g>
+<g data-wire="d7">
+<rect x="1006.0" y="16" width="68.0" height="46" rx="8" fill="#1f8a4c"/>
+<text x="1040.0" y="45" text-anchor="middle" font-size="10.5" font-weight="700" font-family="ui-monospace, monospace" fill="#ffffff">UNO D7</text>
+<path class="wire" d="M1040.0 62 V104" fill="none" stroke="#1f8a4c" stroke-width="3.2"/>
+<rect x="1006.0" y="104" width="68.0" height="54" rx="6" fill="#0f1a17" stroke="#1f8a4c" stroke-width="1.6"/>
+<circle cx="1019.0" cy="117" r="8" fill="#1f8a4c"/>
+<text x="1019.0" y="121" text-anchor="middle" font-size="9.5" font-weight="700" font-family="ui-monospace, monospace" fill="#fff">14</text>
+<text x="1046.0" y="146" text-anchor="middle" font-size="15" font-weight="700" font-family="ui-monospace, monospace" fill="#f2fbf7">D7</text>
+</g>
+<g data-wire="bl">
+<rect x="1078.0" y="16" width="68.0" height="46" rx="8" fill="#b5651d"/>
+<text x="1112.0" y="45" text-anchor="middle" font-size="10.5" font-weight="700" font-family="ui-monospace, monospace" fill="#ffffff">220Ω → 5V</text>
+<path class="wire" d="M1112.0 62 V104" fill="none" stroke="#b5651d" stroke-width="3.2"/>
+<rect x="1078.0" y="104" width="68.0" height="54" rx="6" fill="#0f1a17" stroke="#b5651d" stroke-width="1.6"/>
+<circle cx="1091.0" cy="117" r="8" fill="#b5651d"/>
+<text x="1091.0" y="121" text-anchor="middle" font-size="9.5" font-weight="700" font-family="ui-monospace, monospace" fill="#fff">15</text>
+<text x="1118.0" y="146" text-anchor="middle" font-size="15" font-weight="700" font-family="ui-monospace, monospace" fill="#f2fbf7">A</text>
+</g>
+<g data-wire="lcd-vss">
+<rect x="1150.0" y="16" width="68.0" height="46" rx="8" fill="#222b33"/>
+<text x="1184.0" y="45" text-anchor="middle" font-size="10.5" font-weight="700" font-family="ui-monospace, monospace" fill="#ffffff">GND</text>
+<path class="wire" d="M1184.0 62 V104" fill="none" stroke="#222b33" stroke-width="3.2"/>
+<rect x="1150.0" y="104" width="68.0" height="54" rx="6" fill="#0f1a17" stroke="#222b33" stroke-width="1.6"/>
+<circle cx="1163.0" cy="117" r="8" fill="#222b33"/>
+<text x="1163.0" y="121" text-anchor="middle" font-size="9.5" font-weight="700" font-family="ui-monospace, monospace" fill="#fff">16</text>
+<text x="1190.0" y="146" text-anchor="middle" font-size="15" font-weight="700" font-family="ui-monospace, monospace" fill="#f2fbf7">K</text>
+</g>
+    </svg>
+    <div class="legend">
+      <span><i class="sw" style="background:#d62839"></i> 5 V</span>
+      <span><i class="sw" style="background:#222b33"></i> GND</span>
+      <span><i class="sw" style="background:#1f6fd1"></i> contrast (VO)</span>
+      <span><i class="sw" style="background:#d98a00"></i> control (RS/E)</span>
+      <span><i class="sw" style="background:#1f8a4c"></i> data (D4–D7)</span>
+      <span><i class="sw" style="background:#b5651d"></i> backlight</span>
+      <span><i class="sw" style="background:#9aa7b1"></i> not connected</span>
+    </div>
+    <p class="mini"><strong>Pin 3 (VO) detail:</strong> 10 kΩ pot — outer legs to 5 V and GND, wiper to pin 3. <strong>Backlight:</strong> pin 15 (A) → 220 Ω → 5 V (omit the 220 Ω if your module has the onboard R8 resistor); pin 16 (K) → GND.</p>
+  </section>
+
+  <section class="card">
+    <h2>Arduino Uno R3 header — which pins are used</h2>
+    <svg viewBox="0 0 1236 170" role="img" aria-label="Arduino Uno header pins and what they connect to">
+      <rect x="24" y="10" width="1188" height="148" rx="12" fill="#0d7d7a" stroke="#0a5e5c"/>
+      <text x="40" y="20" fill="#eaf6f5" font-size="11" font-weight="700" font-family="Inter, sans-serif" opacity="0">Uno</text>
+      <g>
+<rect x="60.0" y="24" width="78.0" height="44" rx="6" fill="#7a3fb5" opacity="1"/>
+<text x="99.0" y="43" text-anchor="middle" font-size="14" font-weight="700" font-family="ui-monospace, monospace" fill="#fff">D0</text>
+<text x="99.0" y="59" text-anchor="middle" font-size="9" font-weight="600" font-family="ui-monospace, monospace" fill="#ffffffcc">RX</text>
+<rect x="60.0" y="100" width="78.0" height="40" rx="6" fill="#f0faf8" stroke="#7a3fb5" stroke-width="1.2" opacity="1"/>
+<text x="99.0" y="124" text-anchor="middle" font-size="9.3" font-family="Inter, sans-serif" fill="#33414d">ESP TX via J1</text>
+</g>
+<g>
+<rect x="142.0" y="24" width="78.0" height="44" rx="6" fill="#eef2f5" opacity="0.55"/>
+<text x="181.0" y="43" text-anchor="middle" font-size="14" font-weight="700" font-family="ui-monospace, monospace" fill="#5b6b7a">D1</text>
+<text x="181.0" y="59" text-anchor="middle" font-size="9" font-weight="600" font-family="ui-monospace, monospace" fill="#7d8c97">TX</text>
+<rect x="142.0" y="100" width="78.0" height="40" rx="6" fill="#f6f8fa" stroke="#9aa7b1" stroke-width="1.2" opacity="0.7"/>
+<text x="181.0" y="115" text-anchor="middle" font-size="9.3" font-family="Inter, sans-serif" fill="#33414d">leave</text>
+<text x="181.0" y="128" text-anchor="middle" font-size="9.3" font-family="Inter, sans-serif" fill="#33414d">unconnected</text>
+</g>
+<g>
+<rect x="224.0" y="24" width="78.0" height="44" rx="6" fill="#eef2f5" opacity="0.55"/>
+<text x="263.0" y="43" text-anchor="middle" font-size="14" font-weight="700" font-family="ui-monospace, monospace" fill="#5b6b7a">D2</text>
+<text x="263.0" y="59" text-anchor="middle" font-size="9" font-weight="600" font-family="ui-monospace, monospace" fill="#7d8c97">—</text>
+<rect x="224.0" y="100" width="78.0" height="40" rx="6" fill="#f6f8fa" stroke="#9aa7b1" stroke-width="1.2" opacity="0.7"/>
+<text x="263.0" y="124" text-anchor="middle" font-size="9.3" font-family="Inter, sans-serif" fill="#33414d">unused</text>
+</g>
+<g>
+<rect x="306.0" y="24" width="78.0" height="44" rx="6" fill="#eef2f5" opacity="0.55"/>
+<text x="345.0" y="43" text-anchor="middle" font-size="14" font-weight="700" font-family="ui-monospace, monospace" fill="#5b6b7a">D3</text>
+<text x="345.0" y="59" text-anchor="middle" font-size="9" font-weight="600" font-family="ui-monospace, monospace" fill="#7d8c97">—</text>
+<rect x="306.0" y="100" width="78.0" height="40" rx="6" fill="#f6f8fa" stroke="#9aa7b1" stroke-width="1.2" opacity="0.7"/>
+<text x="345.0" y="124" text-anchor="middle" font-size="9.3" font-family="Inter, sans-serif" fill="#33414d">unused</text>
+</g>
+<g>
+<rect x="388.0" y="24" width="78.0" height="44" rx="6" fill="#1f8a4c" opacity="1"/>
+<text x="427.0" y="43" text-anchor="middle" font-size="14" font-weight="700" font-family="ui-monospace, monospace" fill="#fff">D4</text>
+<text x="427.0" y="59" text-anchor="middle" font-size="9" font-weight="600" font-family="ui-monospace, monospace" fill="#ffffffcc">DATA</text>
+<rect x="388.0" y="100" width="78.0" height="40" rx="6" fill="#f0faf8" stroke="#1f8a4c" stroke-width="1.2" opacity="1"/>
+<text x="427.0" y="115" text-anchor="middle" font-size="9.3" font-family="Inter, sans-serif" fill="#33414d">LCD D4 (pin</text>
+<text x="427.0" y="128" text-anchor="middle" font-size="9.3" font-family="Inter, sans-serif" fill="#33414d">11)</text>
+</g>
+<g>
+<rect x="470.0" y="24" width="78.0" height="44" rx="6" fill="#1f8a4c" opacity="1"/>
+<text x="509.0" y="43" text-anchor="middle" font-size="14" font-weight="700" font-family="ui-monospace, monospace" fill="#fff">D5</text>
+<text x="509.0" y="59" text-anchor="middle" font-size="9" font-weight="600" font-family="ui-monospace, monospace" fill="#ffffffcc">DATA</text>
+<rect x="470.0" y="100" width="78.0" height="40" rx="6" fill="#f0faf8" stroke="#1f8a4c" stroke-width="1.2" opacity="1"/>
+<text x="509.0" y="115" text-anchor="middle" font-size="9.3" font-family="Inter, sans-serif" fill="#33414d">LCD D5 (pin</text>
+<text x="509.0" y="128" text-anchor="middle" font-size="9.3" font-family="Inter, sans-serif" fill="#33414d">12)</text>
+</g>
+<g>
+<rect x="552.0" y="24" width="78.0" height="44" rx="6" fill="#1f8a4c" opacity="1"/>
+<text x="591.0" y="43" text-anchor="middle" font-size="14" font-weight="700" font-family="ui-monospace, monospace" fill="#fff">D6</text>
+<text x="591.0" y="59" text-anchor="middle" font-size="9" font-weight="600" font-family="ui-monospace, monospace" fill="#ffffffcc">DATA</text>
+<rect x="552.0" y="100" width="78.0" height="40" rx="6" fill="#f0faf8" stroke="#1f8a4c" stroke-width="1.2" opacity="1"/>
+<text x="591.0" y="115" text-anchor="middle" font-size="9.3" font-family="Inter, sans-serif" fill="#33414d">LCD D6 (pin</text>
+<text x="591.0" y="128" text-anchor="middle" font-size="9.3" font-family="Inter, sans-serif" fill="#33414d">13)</text>
+</g>
+<g>
+<rect x="634.0" y="24" width="78.0" height="44" rx="6" fill="#1f8a4c" opacity="1"/>
+<text x="673.0" y="43" text-anchor="middle" font-size="14" font-weight="700" font-family="ui-monospace, monospace" fill="#fff">D7</text>
+<text x="673.0" y="59" text-anchor="middle" font-size="9" font-weight="600" font-family="ui-monospace, monospace" fill="#ffffffcc">DATA</text>
+<rect x="634.0" y="100" width="78.0" height="40" rx="6" fill="#f0faf8" stroke="#1f8a4c" stroke-width="1.2" opacity="1"/>
+<text x="673.0" y="115" text-anchor="middle" font-size="9.3" font-family="Inter, sans-serif" fill="#33414d">LCD D7 (pin</text>
+<text x="673.0" y="128" text-anchor="middle" font-size="9.3" font-family="Inter, sans-serif" fill="#33414d">14)</text>
+</g>
+<g>
+<rect x="716.0" y="24" width="78.0" height="44" rx="6" fill="#d98a00" opacity="1"/>
+<text x="755.0" y="43" text-anchor="middle" font-size="14" font-weight="700" font-family="ui-monospace, monospace" fill="#fff">D8</text>
+<text x="755.0" y="59" text-anchor="middle" font-size="9" font-weight="600" font-family="ui-monospace, monospace" fill="#ffffffcc">RS</text>
+<rect x="716.0" y="100" width="78.0" height="40" rx="6" fill="#f0faf8" stroke="#d98a00" stroke-width="1.2" opacity="1"/>
+<text x="755.0" y="115" text-anchor="middle" font-size="9.3" font-family="Inter, sans-serif" fill="#33414d">LCD RS (pin</text>
+<text x="755.0" y="128" text-anchor="middle" font-size="9.3" font-family="Inter, sans-serif" fill="#33414d">4)</text>
+</g>
+<g>
+<rect x="798.0" y="24" width="78.0" height="44" rx="6" fill="#d98a00" opacity="1"/>
+<text x="837.0" y="43" text-anchor="middle" font-size="14" font-weight="700" font-family="ui-monospace, monospace" fill="#fff">D9</text>
+<text x="837.0" y="59" text-anchor="middle" font-size="9" font-weight="600" font-family="ui-monospace, monospace" fill="#ffffffcc">E</text>
+<rect x="798.0" y="100" width="78.0" height="40" rx="6" fill="#f0faf8" stroke="#d98a00" stroke-width="1.2" opacity="1"/>
+<text x="837.0" y="124" text-anchor="middle" font-size="9.3" font-family="Inter, sans-serif" fill="#33414d">LCD E (pin 6)</text>
+</g>
+<g>
+<rect x="880.0" y="24" width="78.0" height="44" rx="6" fill="#eef2f5" opacity="0.55"/>
+<text x="919.0" y="43" text-anchor="middle" font-size="14" font-weight="700" font-family="ui-monospace, monospace" fill="#5b6b7a">D10</text>
+<rect x="880.0" y="100" width="78.0" height="40" rx="6" fill="#f6f8fa" stroke="#9aa7b1" stroke-width="1.2" opacity="0.7"/>
+<text x="919.0" y="124" text-anchor="middle" font-size="9.3" font-family="Inter, sans-serif" fill="#33414d">unused</text>
+</g>
+<g>
+<rect x="962.0" y="24" width="78.0" height="44" rx="6" fill="#eef2f5" opacity="0.55"/>
+<text x="1001.0" y="43" text-anchor="middle" font-size="14" font-weight="700" font-family="ui-monospace, monospace" fill="#5b6b7a">D11</text>
+<rect x="962.0" y="100" width="78.0" height="40" rx="6" fill="#f6f8fa" stroke="#9aa7b1" stroke-width="1.2" opacity="0.7"/>
+<text x="1001.0" y="124" text-anchor="middle" font-size="9.3" font-family="Inter, sans-serif" fill="#33414d">unused</text>
+</g>
+<g>
+<rect x="1044.0" y="24" width="78.0" height="44" rx="6" fill="#eef2f5" opacity="0.55"/>
+<text x="1083.0" y="43" text-anchor="middle" font-size="14" font-weight="700" font-family="ui-monospace, monospace" fill="#5b6b7a">D12</text>
+<rect x="1044.0" y="100" width="78.0" height="40" rx="6" fill="#f6f8fa" stroke="#9aa7b1" stroke-width="1.2" opacity="0.7"/>
+<text x="1083.0" y="124" text-anchor="middle" font-size="9.3" font-family="Inter, sans-serif" fill="#33414d">unused</text>
+</g>
+<g>
+<rect x="1126.0" y="24" width="78.0" height="44" rx="6" fill="#eef2f5" opacity="0.55"/>
+<text x="1165.0" y="43" text-anchor="middle" font-size="14" font-weight="700" font-family="ui-monospace, monospace" fill="#5b6b7a">D13</text>
+<text x="1165.0" y="59" text-anchor="middle" font-size="9" font-weight="600" font-family="ui-monospace, monospace" fill="#7d8c97">LED</text>
+<rect x="1126.0" y="100" width="78.0" height="40" rx="6" fill="#f6f8fa" stroke="#9aa7b1" stroke-width="1.2" opacity="0.7"/>
+<text x="1165.0" y="124" text-anchor="middle" font-size="9.3" font-family="Inter, sans-serif" fill="#33414d">status LED</text>
+</g>
+      <text x="40" y="148" fill="#c9ece8" font-size="11" font-family="monospace">Power header (bottom of Uno): 5V → LCD VDD / pot / backlight rail · GND → LCD VSS, RW, K, ESP GND, pot</text>
+    </svg>
+    <div class="grid2" style="margin-top:14px">
+      <div>
+        <h3 style="margin:0 0 8px;font-size:.95rem;color:var(--teal-dark)">Power, contrast, backlight detail</h3>
+        <svg viewBox="0 0 620 190" role="img" aria-label="Potentiometer and backlight resistor wiring">
+          <!-- rails -->
+          <text x="14" y="26" font-size="11" font-weight="700" font-family="ui-monospace, monospace" fill="#b02020">5 V rail</text>
+          <line x1="80" y1="22" x2="600" y2="22" stroke="#d62839" stroke-width="3.2"/>
+          <text x="14" y="178" font-size="11" font-weight="700" font-family="ui-monospace, monospace" fill="#222b33">GND rail</text>
+          <line x1="80" y1="174" x2="600" y2="174" stroke="#222b33" stroke-width="3.2"/>
+          <!-- pot -->
+          <rect x="96" y="58" width="130" height="78" rx="8" fill="#eef2f5" stroke="#8fa1af"/>
+          <text x="108" y="78" font-size="11" font-weight="700">10 kΩ pot</text>
+          <text x="108" y="94" font-size="10" fill="#5b6b7a" font-family="ui-monospace, monospace">end 1 → 5 V</text>
+          <text x="108" y="110" font-size="10" fill="#5b6b7a" font-family="ui-monospace, monospace">end 2 → GND</text>
+          <text x="108" y="126" font-size="10" fill="#1f6fd1" font-family="ui-monospace, monospace">wiper → LCD pin 3</text>
+          <line x1="161" y1="58" x2="161" y2="22" stroke="#d62839" stroke-width="2.4"/>
+          <line x1="200" y1="136" x2="200" y2="174" stroke="#222b33" stroke-width="2.4"/>
+          <path d="M226 90 H262 Q276 90 276 74 V40 Q276 28 290 28 H316" fill="none" stroke="#1f6fd1" stroke-width="2.6"/>
+          <rect x="318" y="14" width="102" height="28" rx="6" fill="#1f6fd1"/>
+          <text x="369" y="33" text-anchor="middle" font-size="11" font-weight="700" fill="#fff" font-family="ui-monospace, monospace">LCD pin 3 VO</text>
+          <!-- resistor backlight -->
+          <path d="M430 22 V54" stroke="#d62839" stroke-width="2.6"/>
+          <rect x="392" y="54" width="76" height="30" rx="5" fill="#f3e4c8" stroke="#b98a3a"/>
+          <text x="430" y="74" text-anchor="middle" font-size="11" font-weight="700" font-family="ui-monospace, monospace">220 Ω</text>
+          <path d="M430 84 V104 H470" fill="none" stroke="#b5651d" stroke-width="2.6"/>
+          <rect x="472" y="90" width="120" height="28" rx="6" fill="#b5651d"/>
+          <text x="532" y="109" text-anchor="middle" font-size="11" font-weight="700" fill="#fff" font-family="ui-monospace, monospace">LCD pin 15 A</text>
+          <path d="M520 140 V174" stroke="#222b33" stroke-width="2.6"/>
+          <rect x="472" y="126" width="120" height="28" rx="6" fill="#222b33"/>
+          <text x="532" y="145" text-anchor="middle" font-size="11" font-weight="700" fill="#fff" font-family="ui-monospace, monospace">LCD pin 16 K</text>
+        </svg>
+        <div class="hint">LCD VDD (pin 2) → 5 V, VSS (pin 1) &amp; RW (pin 5) → GND. If the display is blank, turn the contrast pot; if it shows solid blocks, contrast is too high.</div>
+      </div>
+      <div>
+        <h3 style="margin:0 0 8px;font-size:.95rem;color:var(--teal-dark)">ESP8266 bridge link (3 wires + J1)</h3>
+        <table>
+          <thead><tr><th>ESP pin</th><th>Connect to</th><th>Notes</th></tr></thead>
+          <tbody>
+            <tr><td class="pin">UART1 TX — GPIO2 (D4)</td><td>J1 jumper → Uno D0 / RX</td><td>57600 8N1, 3.3 V; open J1 while flashing Uno</td></tr>
+            <tr><td class="pin">GND</td><td>Uno GND</td><td>common ground required</td></tr>
+            <tr><td class="pin">3V3 / VCC</td><td>separate 3.3 V ≥500 mA supply</td><td>never Uno 3V3 (150 mA); 100–470 µF near ESP</td></tr>
+            <tr><td class="pin">UART0 TX — GPIO1</td><td>not used (optional)</td><td>has boot noise; use GPIO2 if possible</td></tr>
+          </tbody>
+        </table>
+        <div class="warn"><strong>Flashing the Uno:</strong> the USB-serial chip also drives D0. Keep <strong>J1 open</strong> (or unplug the ESP TX wire) while programming the Uno, then close it to run. Never connect ESP TX to Uno D1/TX.</div>
+        <div class="danger"><strong>ESP power:</strong> the ESP8266 needs its own ≥500 mA 3.3 V supply. The Uno 3.3 V pin (≈150 mA) will brown out on Wi-Fi TX bursts. The LCD itself is happy on the Uno 5 V pin (~20–50 mA).</div>
+      </div>
+    </div>
+  </section>
+
+  <div class="grid2">
+    <section class="card">
+      <h2>1602 LCD pin table</h2>
+      <p class="hint">4-bit parallel mode; header pins are numbered 1–16 along the top edge. Hover a row to highlight the pin above.</p>
+      <table>
+        <thead><tr><th>Pin</th><th>Signal</th><th>Connect to</th><th>Wire</th></tr></thead>
+        <tbody>
+          <tr data-wire="lcd-vss"><td class="pin">1</td><td>VSS</td><td>Uno GND</td><td>black</td></tr>
+          <tr data-wire="lcd-vdd"><td class="pin">2</td><td>VDD</td><td>Uno 5 V</td><td>red</td></tr>
+          <tr data-wire="vo"><td class="pin">3</td><td>VO</td><td>10 kΩ pot wiper (outer legs: 5 V and GND)</td><td>blue</td></tr>
+          <tr data-wire="rs"><td class="pin">4</td><td>RS</td><td>Uno D8</td><td>amber</td></tr>
+          <tr data-wire="lcd-vss"><td class="pin">5</td><td>RW</td><td>Uno GND (write-only, no busy read)</td><td>black</td></tr>
+          <tr data-wire="e"><td class="pin">6</td><td>E</td><td>Uno D9</td><td>amber</td></tr>
+          <tr><td class="pin">7–10</td><td>D0–D3</td><td>Not connected (4-bit mode)</td><td>—</td></tr>
+          <tr data-wire="d4"><td class="pin">11</td><td>D4</td><td>Uno D4</td><td>green</td></tr>
+          <tr data-wire="d5"><td class="pin">12</td><td>D5</td><td>Uno D5</td><td>green</td></tr>
+          <tr data-wire="d6"><td class="pin">13</td><td>D6</td><td>Uno D6</td><td>green</td></tr>
+          <tr data-wire="d7"><td class="pin">14</td><td>D7</td><td>Uno D7</td><td>green</td></tr>
+          <tr data-wire="bl"><td class="pin">15</td><td>A (LED+)</td><td>Uno 5 V via 220 Ω (or direct if onboard R8)</td><td>brown</td></tr>
+          <tr data-wire="lcd-vss"><td class="pin">16</td><td>K (LED−)</td><td>Uno GND</td><td>black</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>Breadboard layout — step by step</h2>
+      <p class="hint">Standard 830-point breadboard. Put the 1602 header in columns 2–17 (pin 1 → column 2 … pin 16 → column 17), e.g. row a; put jumpers in the same column strips (e.g. row c).</p>
+      <ol class="steps">
+        <li><strong>Mount the 1602</strong> across the center trough, header in columns 2–17; verify pin 1 is in column 2 using the module's pin-1 mark (header along the top edge in front view).</li>
+        <li><strong>Rails:</strong> Uno <code>5V</code> → red rail; Uno <code>GND</code> → blue/black rail.</li>
+        <li><strong>LCD power &amp; mode:</strong> pin 1 (col 2) → GND rail; pin 2 (col 3) → 5V rail; pin 5 (col 6, RW) → GND rail; pin 16 (col 17, K) → GND rail.</li>
+        <li><strong>Contrast:</strong> 10 kΩ pot outer legs to 5V and GND rails; wiper → pin 3 (col 4, VO).</li>
+        <li><strong>Backlight:</strong> 5V rail → 220 Ω → pin 15 (col 16, A). Skip the resistor only if the module has the onboard R8 (~100 Ω).</li>
+        <li><strong>Data:</strong> pin 4 (col 5, RS) → D8; pin 6 (col 7, E) → D9; pin 11 (col 12) → D4; pin 12 (col 13) → D5; pin 13 (col 14) → D6; pin 14 (col 15) → D7. Pins 7–10 stay empty.</li>
+        <li><strong>ESP link:</strong> jumper J1 across a breadboard column: one side ← ESP GPIO2 TX, other side → Uno D0. ESP GND → Uno GND. ESP 3V3/VCC → external 3.3 V supply (+ its GND to common GND).</li>
+        <li><strong>Done:</strong> with J1 closed and Uno powered, the boot banner (<code>UNO LCD RELAY</code> / <code>READY 57600 8N1</code>) should appear. Open J1 before flashing the Uno, close afterwards.</li>
+      </ol>
+    </section>
+  </div>
+
+</main>
+<footer style="text-align:center;color:#5b6b7a;font-size:.8rem;padding:0 20px 30px">Generated for the <code>uno-lcd-relay</code> project · matches docs/plan.md (16-pin 4-bit LCD, USART0 RX D0 57600, display-only receiver)</footer>
+<script>
+  const allWireEls = () => document.querySelectorAll('svg [data-wire], tr[data-wire]');
+  document.querySelectorAll('svg [data-wire], tr[data-wire]').forEach(el => {
+    const id = el.getAttribute('data-wire');
+    const on = () => {
+      const matching = document.querySelectorAll('[data-wire="' + id + '"]');
+      allWireEls().forEach(x => x.classList.add('dimmed'));
+      matching.forEach(x => {
+        x.classList.remove('dimmed');
+        x.classList.add('hl');
+        if (x.classList.contains('wire')) x.classList.add('hlwire');
+      });
+    };
+    const off = () => {
+      allWireEls().forEach(x => x.classList.remove('dimmed', 'hl', 'hlwire'));
+    };
+    el.addEventListener('mouseenter', on);
+    el.addEventListener('mouseleave', off);
+  });
+</script>
+</body>
+</html>

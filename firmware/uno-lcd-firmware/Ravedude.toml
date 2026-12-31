@@ -1,0 +1,4 @@
+[general]
+board = "uno"
+open-console = false
+serial-baudrate = 57600

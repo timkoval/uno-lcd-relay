@@ -1,0 +1,6 @@
+/target/
+/firmware/uno-lcd-firmware/target/
+**/*.elf
+**/*.hex
+**/*.bin
+.DS_Store
