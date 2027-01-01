@@ -1,6 +1,6 @@
 use uno_relay_core::{
     parse_payload, DecodedPayload, DisplayState, FeedResult, Hd44780, InPlaceFrameDecoder, LcdBus,
-    PingStats, Viewport, PROTOCOL_VERSION,
+    PingStats, Viewport, PROTOCOL_VERSION, STEP_DWELL_MS,
 };
 
 /// Recording mock bus for the host-side integration tests.
@@ -110,6 +110,12 @@ const TEXT64_SEQ300_FRAME: &[u8] = &[
     0x78, 0x78, 0x78, 0x78, 0x78, 0x78, 0xB1, 0x6E, 0x00,
 ];
 
+const SLIDES_SEQ42_FRAME: &[u8] = &[
+    0x2A, 0x01, 0x2A, 0x05, 0x02, 0x10, 0x2A, 0x48, 0x61, 0x70, 0x70, 0x79, 0x20, 0x4E, 0x65, 0x77,
+    0x20, 0x59, 0x65, 0x61, 0x72, 0x2A, 0x04, 0x32, 0x30, 0x32, 0x37, 0xB8, 0x17, 0x05, 0x45, 0x6C,
+    0x69, 0x6E, 0x61, 0x04, 0x32, 0x30, 0x32, 0x37, 0xB8, 0x17, 0x03, 0x46, 0x04, 0x00,
+];
+
 fn row_string(viewport: &Viewport, row: usize) -> String {
     String::from_utf8(viewport[row].to_vec()).unwrap()
 }
@@ -190,6 +196,31 @@ fn golden_ping_frame_renders_heartbeat_then_restores() {
 }
 
 #[test]
+fn golden_slides_frame_shows_centered_sequence() {
+    let mut harness = Harness::new();
+    let payloads = harness.feed(SLIDES_SEQ42_FRAME);
+    assert_eq!(payloads.len(), 1);
+    assert_eq!(payloads[0][2], 0x05);
+    assert_eq!(harness.decoder.frames_ok(), 1);
+    assert_eq!(harness.decoder.total_errors(), 0);
+    assert!(harness.display.slides_active());
+    assert_rows(&harness.display, "*Happy New Year*", "      2027      ");
+
+    harness.display.tick(STEP_DWELL_MS - 1);
+    assert_eq!(harness.display.slide_index(), 0);
+    harness.display.tick(1);
+    assert_eq!(harness.display.slide_index(), 1);
+    assert_rows(&harness.display, "     Elina      ", "      2027      ");
+
+    // A Ping overlay restores the current slide afterwards.
+    harness.display.show_ping(9, harness.stats());
+    assert_rows(&harness.display, "PING #0009      ", "OK RX:1 ERR:0   ");
+    harness.display.tick(1000);
+    assert_rows(&harness.display, "     Elina      ", "      2027      ");
+    assert_eq!(harness.display.slide_index(), 1);
+}
+
+#[test]
 fn golden_text_frames_render_and_empty_returns_to_idle() {
     let mut harness = Harness::new();
     harness.feed(TEXT_HELLO_SEQ7_FRAME);
@@ -202,13 +233,18 @@ fn golden_text_frames_render_and_empty_returns_to_idle() {
     harness.feed(TEXT_HELLO_AGAIN_SEQ10_FRAME);
     assert_rows(&harness.display, "HELLO-AGAIN     ", "                ");
 
-    // Multi-line (>2 lines) flattens into a static two-line view when it fits.
+    // Three lines are shown two at a time; the reader steps after 3 s and loops.
     harness.feed(TEXT_MULTILINE_SEQ8_FRAME);
     assert_eq!(harness.display.line_count(), 3);
-    assert_rows(&harness.display, "Line 1 Line 2   ", "Line 3          ");
-    harness.display.tick(5000);
-    assert_eq!(harness.display.ticker_offset(), 0);
-    assert_rows(&harness.display, "Line 1 Line 2   ", "Line 3          ");
+    assert_rows(&harness.display, "Line 1          ", "Line 2          ");
+    harness.display.tick(STEP_DWELL_MS - 1);
+    assert_eq!(harness.display.view_start(), 0);
+    harness.display.tick(1);
+    assert_eq!(harness.display.view_start(), 1);
+    assert_rows(&harness.display, "Line 2          ", "Line 3          ");
+    harness.display.tick(STEP_DWELL_MS);
+    assert_eq!(harness.display.view_start(), 0);
+    assert_rows(&harness.display, "Line 1          ", "Line 2          ");
 
     harness.feed(TEXT_EMPTY_SEQ6_FRAME);
     assert!(harness.display.is_idle());
@@ -269,7 +305,7 @@ fn golden_max_256_byte_raw_payload_and_long_text_scroll() {
     assert_eq!(payloads[0].len(), 256);
     assert!(payloads[0].iter().all(|&b| b == b'A'));
     assert_eq!(harness.display.line_count(), 16);
-    assert_rows(&harness.display, "AAAAAAAAAAAAAAAA", " AAAAAAAAAAAAAAA");
+    assert_rows(&harness.display, "AAAAAAAAAAAAAAAA", "AAAAAAAAAAAAAAAA");
     assert_eq!(harness.decoder.frames_ok(), 1);
     assert_eq!(harness.decoder.total_errors(), 0);
     assert_eq!(harness.decoder.overflows(), 0);
@@ -277,7 +313,7 @@ fn golden_max_256_byte_raw_payload_and_long_text_scroll() {
     // Text length 64, seq 300 (multi-byte postcard varint): four 16-char lines.
     harness.feed(TEXT64_SEQ300_FRAME);
     assert_eq!(harness.display.line_count(), 4);
-    assert_rows(&harness.display, "xxxxxxxxxxxxxxxx", " xxxxxxxxxxxxxxx");
+    assert_rows(&harness.display, "xxxxxxxxxxxxxxxx", "xxxxxxxxxxxxxxxx");
     assert_eq!(harness.decoder.frames_ok(), 2);
 }
 
@@ -312,8 +348,8 @@ fn end_to_end_frame_to_hd44780_render_uses_shadow_diff_and_no_clear() {
     lcd.render(&mut bus, &harness.display.viewport());
     assert!(bus.nibbles.is_empty());
 
-    // Scroll frame: tick once, render; only changed cells are written and
-    // Clear Display is never emitted.
+    // Step frame: after one dwell the reader advances one line; only changed
+    // cells are written and Clear Display is never emitted.
     harness.feed(TEXT_MULTILINE_SEQ8_FRAME);
     let viewport = harness.display.viewport();
     lcd.render(&mut bus, &viewport);
@@ -321,13 +357,13 @@ fn end_to_end_frame_to_hd44780_render_uses_shadow_diff_and_no_clear() {
     RecordingBus::assert_no_clear(&writes);
     assert_eq!(lcd.shadow(), &viewport);
 
-    harness.display.tick(3000);
+    harness.display.tick(STEP_DWELL_MS);
     let viewport = harness.display.viewport();
     lcd.render(&mut bus, &viewport);
     let writes = bus.take_writes();
     RecordingBus::assert_no_clear(&writes);
     assert_eq!(lcd.shadow(), &viewport);
-    assert_rows(&harness.display, "Line 1 Line 2   ", "Line 3          ");
+    assert_rows(&harness.display, "Line 2          ", "Line 3          ");
 
     // A raw binary payload updates both rows without clearing the display.
     harness.feed(RAW_BINARY24_FRAME);

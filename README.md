@@ -21,7 +21,7 @@ See [`docs/plan.md`](docs/plan.md) for the full design and resolved decisions.
 │   │   ├── frame.rs            # CRC16-XMODEM + in-place COBS frame decoder
 │   │   ├── protocol.rs         # Postcard EnvelopeRef decoder + raw fallback
 │   │   ├── hd44780.rs          # LcdBus trait, 4-bit init, 2x16 shadow diff
-│   │   └── display.rs          # Wrapping, vertical scroll, Ping overlay
+│   │   └── display.rs          # Wrapping, stepped line reader, Ping overlay
 │   └── tests/golden_frames.rs  # Golden vectors from esp8266-rs/crates/protocol
 └── firmware/uno-lcd-firmware/  # AVR binary crate (excluded from host workspace)
     ├── .cargo/config.toml      # target = avr-none, atmega328p, build-std=core
@@ -120,13 +120,21 @@ COBS(payload || crc16_xmodem(payload) as little-endian u16) || 0x00
 - **`Text` / printable raw payload:** split on `\n`, hard-wrap at 16 columns,
   up to 16 lines; `\r` ignored, `\t` mapped to space, non-ASCII/non-printable
   characters rendered as `?`.
-- **Static display** for 1–2 lines. **Vertical running scroll** for >2 lines:
-  two-line viewport advances one line every 1.5 s, with a 1.5 s extra pause at
-  the first and last viewport (3.0 s dwell each), then loops.
+- **`Slides` command (postcard variant 5):** the sender supplies 1–6 frames,
+  each with `top`/`bottom` text (≤16 bytes) and `hold_ms` (0 defaults to
+  3 s), plus a `repeat` flag. Both lines are centered on the 16-column
+  display. Each frame shows for its hold time, then advances; with `repeat`
+  the sequence loops, otherwise the last frame stays. Example:
+  `*Happy New Year*` / `2027` for 3 s, then `Elina` / `2027` forever. The text
+  is carried in the postcard payload, so new greetings need no reflash.
+- **Static display** for 1–2 lines. **Stepped line reader** for >2 lines:
+  the two-line viewport shows lines `n` and `n+1` for 3 s, then advances one
+  line (`(1,2) -> (2,3) -> ...`), overlapping the previous bottom line, and
+  wraps back to `(1,2)` after the last window.
 - **Empty `Text("")`, empty raw payload, empty `RawBytes`:** clears to the idle
-  banner and stops any active scroll.
+  banner and stops any active stepping.
 - **`Ping`:** ~1 s heartbeat overlay `PING #0042` / `OK RX:12 ERR:0`, then
-  restores the previous content (or idle). Scroll timing is paused during the
+  restores the previous content (or idle). Step timing is paused during the
   overlay.
 - **Binary `RawBytes` / non-printable raw `curl`:** static header + hex preview,
   e.g. `RAW 12B #0042` / `DE AD BE EF ..`, or `RAW 24B` / `DE AD BE EF ..`.
@@ -137,7 +145,7 @@ COBS(payload || crc16_xmodem(payload) as little-endian u16) || 0x00
   current display is left unchanged.
 - LCD updates use a 32-byte shadow buffer and write only changed cells. Clear
   Display (`0x01`) is issued only during initialization, never on routine
-  updates or scroll steps.
+  updates or step changes.
 
 ## Host tests
 
@@ -157,12 +165,12 @@ The suite covers:
   `SetPwm`, `Text` (including empty and multi-line), `RawBytes`, raw `curl`
   payloads, and the 256-byte maximum payload.
 - `DisplayState`: line splitting, 15/16/17/32/33-column wrapping, consecutive
-  and trailing newlines, 1.5 s/3.0 s scroll cadence and loop, Ping overlay
+  and trailing newlines, 3.0 s step cadence and loop, Ping overlay
   restore, sanitization, empty-payload idle reset, raw hex previews, and
   display-only command labels.
 - `Hd44780` with a mock `LcdBus`: exact 4-bit init sequence and delays, DDRAM
   row addressing (`0x80|col`, `0xC0|col`), high-nibble-first writes, sparse and
-  contiguous change diffing, and no Clear Display on updates or scroll steps.
+  contiguous change diffing, and no Clear Display on updates or step changes.
 - `RxRing`: full/empty boundaries, 128-byte wraparound, overrun counter
   saturation.
 
