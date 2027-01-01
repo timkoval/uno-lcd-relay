@@ -10,7 +10,12 @@
 //!     SetPwm { pin: u8, duty: u8 },      // variant 2
 //!     Text(String),                      // variant 3 (varint len + UTF-8)
 //!     RawBytes(Vec<u8>),                 // variant 4 (varint len + bytes)
+//!     Slides {                           // variant 5
+//!         slides: Vec<Slide>,            // varint len (1..=6) + slides
+//!         repeat: bool,
+//!     },
 //! }
+//! struct Slide { top: String, bottom: String, hold_ms: u16 }
 //! ```
 //!
 //! Integers in postcard are unsigned LEB128 varints. A payload is treated as
@@ -19,6 +24,38 @@
 //! [`DecodedPayload::RawCurl`].
 
 pub const PROTOCOL_VERSION: u8 = 1;
+pub const MAX_SLIDES: usize = 6;
+pub const MAX_SLIDE_LINE: usize = 16;
+
+/// One slide of the `Command::Slides` variant (centered two-line frame).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlideRef<'a> {
+    pub top: &'a str,
+    pub bottom: &'a str,
+    pub hold_ms: u16,
+}
+
+/// Fixed-capacity view over the decoded `slides` vec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlidesRef<'a> {
+    items: [SlideRef<'a>; MAX_SLIDES],
+    len: u8,
+    pub repeat: bool,
+}
+
+impl<'a> SlidesRef<'a> {
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn as_slice(&self) -> &[SlideRef<'a>] {
+        &self.items[..self.len as usize]
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EnvelopeRef<'a> {
@@ -34,6 +71,7 @@ pub enum CommandRef<'a> {
     SetPwm { pin: u8, duty: u8 },
     Text(&'a str),
     RawBytes(&'a [u8]),
+    Slides(SlidesRef<'a>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +87,7 @@ pub enum WireError {
     InvalidBool,
     InvalidUtf8,
     UnknownVariant(u32),
+    InvalidSlides,
     TrailingBytes,
 }
 
@@ -230,6 +269,34 @@ pub fn decode_envelope_wire(bytes: &[u8]) -> Result<EnvelopeRef<'_>, WireError> 
         },
         3 => CommandRef::Text(reader.read_str()?),
         4 => CommandRef::RawBytes(reader.read_length_prefixed_bytes()?),
+        5 => {
+            let count = reader.read_varint(2, MAX_SLIDES as u32)?;
+            if count == 0 {
+                return Err(WireError::InvalidSlides);
+            }
+            let empty = SlideRef {
+                top: "",
+                bottom: "",
+                hold_ms: 0,
+            };
+            let mut items = [empty; MAX_SLIDES];
+            for slot in items.iter_mut().take(count as usize) {
+                let top = reader.read_str()?;
+                let bottom = reader.read_str()?;
+                let hold_ms = reader.read_varint(2, u16::MAX as u32)? as u16;
+                *slot = SlideRef {
+                    top,
+                    bottom,
+                    hold_ms,
+                };
+            }
+            let repeat = reader.read_bool()?;
+            CommandRef::Slides(SlidesRef {
+                items,
+                len: count as u8,
+                repeat,
+            })
+        }
         other => return Err(WireError::UnknownVariant(other)),
     };
     if !reader.is_empty() {
@@ -459,7 +526,7 @@ mod tests {
         let cases: [&[u8]; 7] = [
             &[],
             &[0x01],
-            &[0x01, 0x01, 0x05],             // unknown command variant 5
+            &[0x01, 0x01, 0x06],             // unknown command variant 6
             &[0x01, 0x01, 0x01, 0x05, 0x02], // bool must be 0 or 1
             &[0x01, 0x01, 0x03, 0x01, 0xFF], // invalid UTF-8 text
             &[0x01, 0x01, 0x03, 0x80, 0x02], // length 256 with no data
@@ -473,8 +540,12 @@ mod tests {
             );
         }
         assert_eq!(
+            decode_envelope_wire(&[0x01, 0x01, 0x06]),
+            Err(WireError::UnknownVariant(6))
+        );
+        assert_eq!(
             decode_envelope_wire(&[0x01, 0x01, 0x05]),
-            Err(WireError::UnknownVariant(5))
+            Err(WireError::UnexpectedEnd)
         );
         assert_eq!(
             decode_envelope_wire(&[0x01, 0x01, 0x01, 0x05, 0x02]),
@@ -557,5 +628,42 @@ mod tests {
         );
         assert_eq!(parse_payload(b"hello"), DecodedPayload::RawCurl(b"hello"));
         assert_eq!(parse_payload(b""), DecodedPayload::RawCurl(b""));
+    }
+    #[test]
+    fn decodes_slides_from_esp_golden_vector() {
+        // postcard bytes from esp8266-rs for:
+        // seq=42, Slides(repeat=false, [
+        //   {"*Happy New Year*", "2027", 3000},
+        //   {"Elina", "2027", 3000},
+        // ]).
+        let msg = [
+            0x01, 0x2A, 0x05, 0x02, 0x10, 0x2A, 0x48, 0x61, 0x70, 0x70, 0x79, 0x20, 0x4E, 0x65,
+            0x77, 0x20, 0x59, 0x65, 0x61, 0x72, 0x2A, 0x04, 0x32, 0x30, 0x32, 0x37, 0xB8, 0x17,
+            0x05, 0x45, 0x6C, 0x69, 0x6E, 0x61, 0x04, 0x32, 0x30, 0x32, 0x37, 0xB8, 0x17, 0x00,
+        ];
+        let env = decode_envelope_wire(&msg).unwrap();
+        assert_eq!(env.version, 1);
+        assert_eq!(env.seq, 42);
+        let CommandRef::Slides(slides) = env.payload else {
+            panic!("expected slides, got {:?}", env.payload);
+        };
+        assert!(!slides.repeat);
+        assert_eq!(slides.len(), 2);
+        let items = slides.as_slice();
+        assert_eq!(items[0].top, "*Happy New Year*");
+        assert_eq!(items[0].bottom, "2027");
+        assert_eq!(items[0].hold_ms, 3000);
+        assert_eq!(items[1].top, "Elina");
+        assert_eq!(items[1].bottom, "2027");
+        assert_eq!(items[1].hold_ms, 3000);
+        assert!(matches!(parse_payload(&msg), DecodedPayload::Envelope(_)));
+
+        // Zero slides and more than MAX_SLIDES are rejected.
+        let zero = [0x01, 0x01, 0x05, 0x00, 0x00];
+        assert_eq!(decode_envelope_wire(&zero), Err(WireError::InvalidSlides));
+        let seven = [
+            0x01, 0x01, 0x05, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(decode_envelope_wire(&seven), Err(WireError::VarintOverflow));
     }
 }

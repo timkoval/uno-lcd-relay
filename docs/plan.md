@@ -1,5 +1,11 @@
 # Implementation Plan: `uno-lcd-relay` — Pure-Rust ATmega328P UART-to-1602-LCD Firmware
 
+> **Final display decision (implemented):** the horizontal ticker and vertical
+> running scroll were both dropped after hardware testing. Messages with more
+> than two wrapped lines use a **stepped line reader**: show lines `(n, n+1)`
+> for 3 s, then advance one line with overlap, looping. Hard wrap at 16 columns,
+> up to 16 lines. See `README.md` for current behavior.
+
 ## 1. Executive Summary & System Architecture
 
 This document specifies a standalone bare-metal Rust firmware repository (`uno-lcd-relay`) targeting an **Arduino Uno R3-compatible board (ATmega328P, 16 MHz, 32 KB Flash, 2 KB SRAM, 1 KB EEPROM, 5 V logic)**. The Uno operates strictly as a **display-only receiver**: an ESP8266 (`esp8266-rs`) acts solely as a Wi-Fi-to-UART bridge—accepting text over Wi-Fi via `HTTP POST /relay` (postcard `Envelope` from the TUI or raw text from `curl`) and emitting framed `57600 8N1` payloads (`COBS(payload || CRC16-XMODEM LE) || 0x00`) over UART—which the Uno decodes and renders onto a **16-pin 16×2 HD44780 (1602) character LCD** in **4-bit parallel mode**.

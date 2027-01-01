@@ -1,7 +1,7 @@
-//! 16x2 display state machine: layout, hard wrapping, horizontal symbol-shift
-//! ticker, and the brief Ping heartbeat overlay.
+//! 16x2 display state machine: layout, hard wrapping, stepped line reader,
+//! and the brief Ping heartbeat overlay.
 
-use crate::protocol::{CommandRef, EnvelopeRef};
+use crate::protocol::{CommandRef, EnvelopeRef, SlidesRef, MAX_SLIDES};
 
 pub const COLS: usize = 16;
 pub const ROWS: usize = 2;
@@ -14,16 +14,27 @@ pub type Viewport = [Line; ROWS];
 pub const IDLE_TOP: Line = *b"UNO LCD RELAY   ";
 pub const IDLE_BOTTOM: Line = *b"READY 57600 8N1 ";
 
-/// Horizontal ticker: time each one-column symbol shift stays on screen.
-pub const TICKER_STEP_MS: u16 = 150;
-/// Extra dwell at offset 0 before each ticker pass restarts.
-pub const TICKER_START_PAUSE_MS: u16 = 600;
-/// Blank columns scrolled past the end of the text before looping.
-pub const TICKER_GAP: usize = 4;
+/// Time each two-line window stays on screen before advancing one line.
+pub const STEP_DWELL_MS: u16 = 3000;
 /// Ping status overlay duration.
 pub const PING_OVERLAY_MS: u16 = 1000;
+/// Default hold time for a slide whose `hold_ms` is zero.
+pub const DEFAULT_SLIDE_MS: u16 = 3000;
 
 const BLANK_LINE: Line = [b' '; COLS];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Slide {
+    top: Line,
+    bottom: Line,
+    hold_ms: u16,
+}
+
+const BLANK_SLIDE: Slide = Slide {
+    top: BLANK_LINE,
+    bottom: BLANK_LINE,
+    hold_ms: DEFAULT_SLIDE_MS,
+};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PingStats {
@@ -39,7 +50,7 @@ struct PingOverlay {
     remaining_ms: u16,
 }
 
-/// Two-line viewport state with horizontal ticker timing driven by [`tick`].
+/// Two-line viewport state with stepped reader timing driven by [`tick`].
 ///
 /// [`tick`]: DisplayState::tick
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,8 +58,14 @@ pub struct DisplayState {
     lines: [Line; MAX_LINES],
     line_count: u8,
     idle: bool,
-    ticker_offset: u16,
-    ticker_ms: u16,
+    view_start: u8,
+    step_ms: u16,
+    slides: [Slide; MAX_SLIDES],
+    slide_count: u8,
+    slide_index: u8,
+    slide_repeat: bool,
+    slides_active: bool,
+    slide_ms: u16,
     ping: Option<PingOverlay>,
 }
 
@@ -58,8 +75,14 @@ impl DisplayState {
             lines: [[b' '; COLS]; MAX_LINES],
             line_count: 0,
             idle: true,
-            ticker_offset: 0,
-            ticker_ms: 0,
+            view_start: 0,
+            step_ms: 0,
+            slides: [BLANK_SLIDE; MAX_SLIDES],
+            slide_count: 0,
+            slide_index: 0,
+            slide_repeat: false,
+            slides_active: false,
+            slide_ms: 0,
             ping: None,
         }
     }
@@ -68,8 +91,12 @@ impl DisplayState {
     pub fn show_idle(&mut self) {
         self.idle = true;
         self.line_count = 0;
-        self.ticker_offset = 0;
-        self.ticker_ms = 0;
+        self.view_start = 0;
+        self.step_ms = 0;
+        self.slides_active = false;
+        self.slide_count = 0;
+        self.slide_index = 0;
+        self.slide_ms = 0;
         self.ping = None;
     }
 
@@ -121,6 +148,40 @@ impl DisplayState {
         }
     }
 
+    /// Display a scripted sequence of centered two-line slides.
+    ///
+    /// Each slide stays for its `hold_ms` (zero selects [`DEFAULT_SLIDE_MS`]).
+    /// With `repeat` the sequence loops; otherwise it stops on the last slide.
+    pub fn show_slides(&mut self, list: &SlidesRef<'_>) {
+        let count = list.len().min(MAX_SLIDES);
+        if count == 0 {
+            self.show_idle();
+            return;
+        }
+        self.idle = false;
+        self.line_count = 0;
+        self.view_start = 0;
+        self.step_ms = 0;
+        self.ping = None;
+        self.slide_count = count as u8;
+        self.slide_index = 0;
+        self.slide_repeat = list.repeat;
+        self.slides_active = true;
+        self.slide_ms = 0;
+        for (slot, slide) in self.slides.iter_mut().zip(list.as_slice().iter()) {
+            let hold = if slide.hold_ms == 0 {
+                DEFAULT_SLIDE_MS
+            } else {
+                slide.hold_ms
+            };
+            *slot = Slide {
+                top: center_text(slide.top),
+                bottom: center_text(slide.bottom),
+                hold_ms: hold,
+            };
+        }
+    }
+
     /// Display a non-actuated `SetPin` notice (display-only firmware).
     pub fn show_set_pin(&mut self, pin: u8, high: bool) {
         let mut top = LineFmt::new();
@@ -166,6 +227,7 @@ impl DisplayState {
             CommandRef::SetPwm { pin, duty } => self.show_set_pwm(pin, duty),
             CommandRef::Text(text) => self.show_text(text),
             CommandRef::RawBytes(bytes) => self.show_raw_envelope(envelope.seq, bytes),
+            CommandRef::Slides(slides) => self.show_slides(&slides),
         }
     }
 
@@ -186,27 +248,51 @@ impl DisplayState {
             return;
         }
 
-        if self.idle || self.line_count <= 2 || self.ticker_len() <= 2 * COLS {
-            self.ticker_offset = 0;
-            self.ticker_ms = 0;
+        if self.slides_active {
+            self.tick_slides(elapsed_ms);
             return;
         }
-        let max_offset = (self.ticker_len() + TICKER_GAP) as u16;
-        self.ticker_ms = self.ticker_ms.saturating_add(elapsed_ms);
-        loop {
-            let dwell = if self.ticker_offset == 0 {
-                TICKER_STEP_MS + TICKER_START_PAUSE_MS
+        if self.idle || self.line_count <= 2 {
+            self.view_start = 0;
+            self.step_ms = 0;
+            return;
+        }
+        let max_start = self.line_count - 2;
+        self.step_ms = self.step_ms.saturating_add(elapsed_ms);
+        while self.step_ms >= STEP_DWELL_MS {
+            self.step_ms -= STEP_DWELL_MS;
+            if self.view_start < max_start {
+                self.view_start += 1;
             } else {
-                TICKER_STEP_MS
-            };
-            if self.ticker_ms < dwell {
+                self.view_start = 0;
+            }
+        }
+    }
+
+    fn tick_slides(&mut self, elapsed_ms: u16) {
+        if self.slide_count <= 1 {
+            self.slide_ms = 0;
+            return;
+        }
+        self.slide_ms = self.slide_ms.saturating_add(elapsed_ms);
+        loop {
+            let index = (self.slide_index as usize).min(self.slide_count as usize - 1);
+            let hold = self.slides[index].hold_ms;
+            let hold = if hold == 0 { DEFAULT_SLIDE_MS } else { hold };
+            if self.slide_ms < hold {
                 break;
             }
-            self.ticker_ms -= dwell;
-            if self.ticker_offset < max_offset {
-                self.ticker_offset += 1;
+            let can_advance = self.slide_repeat || (self.slide_index + 1) < self.slide_count;
+            if !can_advance {
+                // Last slide without repeat stays on screen indefinitely.
+                self.slide_ms = 0;
+                break;
+            }
+            self.slide_ms -= hold;
+            if (self.slide_index + 1) < self.slide_count {
+                self.slide_index += 1;
             } else {
-                self.ticker_offset = 0;
+                self.slide_index = 0;
             }
         }
     }
@@ -216,98 +302,24 @@ impl DisplayState {
         if let Some(ping) = self.ping {
             return ping_viewport(ping);
         }
-        if self.idle || self.line_count == 0 {
+        if self.idle {
             return [IDLE_TOP, IDLE_BOTTOM];
         }
-        if self.line_count <= 2 {
-            let top = self.lines[0];
-            let bottom = if self.line_count >= 2 {
-                self.lines[1]
-            } else {
-                BLANK_LINE
-            };
-            return [top, bottom];
+        if self.slides_active {
+            let index = (self.slide_index as usize).min(self.slide_count as usize - 1);
+            let slide = &self.slides[index];
+            return [slide.top, slide.bottom];
         }
-        let total = self.ticker_len();
-        if total <= 2 * COLS {
-            return self.static_flatten_viewport(total);
+        if self.line_count == 0 {
+            return [IDLE_TOP, IDLE_BOTTOM];
         }
-        let offset = (self.ticker_offset as usize).min(total + TICKER_GAP);
-        let mut top = BLANK_LINE;
-        let mut bottom = BLANK_LINE;
-        for col in 0..COLS {
-            top[col] = self.ticker_byte(offset + col, total);
-            bottom[col] = self.ticker_byte(offset + COLS + col, total);
-        }
-        [top, bottom]
-    }
-
-    fn line_trim_len(line: &Line) -> usize {
-        line.iter()
-            .rposition(|&byte| byte != b' ')
-            .map(|index| index + 1)
-            .unwrap_or(0)
-    }
-
-    /// Flattened hard-wrapped lines joined with single spaces, skipping
-    /// per-line padding.
-    fn ticker_len(&self) -> usize {
-        let count = self.line_count as usize;
-        let mut total = 0usize;
-        for index in 0..count {
-            total += Self::line_trim_len(&self.lines[index]);
-            if index + 1 < count {
-                total += 1;
-            }
-        }
-        total
-    }
-
-    fn ticker_byte(&self, index: usize, total: usize) -> u8 {
-        if index >= total {
-            return b' ';
-        }
-        let count = self.line_count as usize;
-        let mut remaining = index;
-        for line_index in 0..count {
-            let len = Self::line_trim_len(&self.lines[line_index]);
-            if remaining < len {
-                return self.lines[line_index][remaining];
-            }
-            remaining -= len;
-            if line_index + 1 < count {
-                if remaining == 0 {
-                    return b' ';
-                }
-                remaining -= 1;
-            }
-        }
-        b' '
-    }
-
-    fn static_flatten_viewport(&self, total: usize) -> Viewport {
-        let (row0_end, row1_start) = if total <= COLS {
-            (total, total)
+        let top_index = (self.view_start as usize).min(self.line_count.saturating_sub(2) as usize);
+        let top = self.lines[top_index];
+        let bottom = if self.line_count >= 2 {
+            self.lines[top_index + 1]
         } else {
-            let mut split = (COLS, COLS);
-            for pos in (1..COLS).rev() {
-                if self.ticker_byte(pos, total) == b' ' && total - (pos + 1) <= COLS {
-                    split = (pos, pos + 1);
-                    break;
-                }
-            }
-            split
+            BLANK_LINE
         };
-        let mut top = BLANK_LINE;
-        let mut bottom = BLANK_LINE;
-        for col in 0..COLS {
-            if col < row0_end {
-                top[col] = self.ticker_byte(col, total);
-            }
-            if row1_start + col < total {
-                bottom[col] = self.ticker_byte(row1_start + col, total);
-            }
-        }
         [top, bottom]
     }
 
@@ -319,20 +331,33 @@ impl DisplayState {
         self.line_count
     }
 
-    pub fn ticker_offset(&self) -> u16 {
-        self.ticker_offset
+    /// Index of the first displayed line in the stepped reader.
+    pub fn view_start(&self) -> u8 {
+        self.view_start
     }
 
     pub fn ping_active(&self) -> bool {
         self.ping.is_some()
     }
 
+    pub fn slides_active(&self) -> bool {
+        self.slides_active
+    }
+
+    pub fn slide_index(&self) -> u8 {
+        self.slide_index
+    }
+
     fn set_layout(&mut self, lines: [Line; MAX_LINES], count: u8) {
         self.lines = lines;
         self.line_count = count;
         self.idle = false;
-        self.ticker_offset = 0;
-        self.ticker_ms = 0;
+        self.view_start = 0;
+        self.step_ms = 0;
+        self.slides_active = false;
+        self.slide_count = 0;
+        self.slide_index = 0;
+        self.slide_ms = 0;
         self.ping = None;
     }
 
@@ -395,6 +420,26 @@ fn is_text_like(bytes: &[u8]) -> bool {
     bytes
         .iter()
         .all(|&b| matches!(b, b'\n' | b'\r' | b'\t' | 0x20..=0x7E))
+}
+
+fn center_text(text: &str) -> Line {
+    let mut content = [b' '; COLS];
+    let mut len = 0usize;
+    for ch in text.chars() {
+        if len == COLS {
+            break;
+        }
+        content[len] = match ch {
+            '\t' | '\n' | '\r' => b' ',
+            c if (' '..='~').contains(&c) => c as u8,
+            _ => b'?',
+        };
+        len += 1;
+    }
+    let mut line = BLANK_LINE;
+    let pad = (COLS - len) / 2;
+    line[pad..pad + len].copy_from_slice(&content[..len]);
+    line
 }
 
 fn ping_viewport(ping: PingOverlay) -> Viewport {
@@ -550,7 +595,7 @@ mod tests {
         let display = DisplayState::new();
         assert!(display.is_idle());
         assert_eq!(display.line_count(), 0);
-        assert_eq!(display.ticker_offset(), 0);
+        assert_eq!(display.view_start(), 0);
         assert!(!display.ping_active());
         assert_rows(&display, "UNO LCD RELAY   ", "READY 57600 8N1 ");
     }
@@ -563,13 +608,13 @@ mod tests {
         assert_eq!(display.line_count(), 1);
         assert_rows(&display, "HELLO           ", "                ");
         display.tick(10_000);
-        assert_eq!(display.ticker_offset(), 0);
+        assert_eq!(display.view_start(), 0);
 
         display.show_text("Line 1\nLine 2");
         assert_eq!(display.line_count(), 2);
         assert_rows(&display, "Line 1          ", "Line 2          ");
         display.tick(10_000);
-        assert_eq!(display.ticker_offset(), 0);
+        assert_eq!(display.view_start(), 0);
     }
 
     #[test]
@@ -588,26 +633,26 @@ mod tests {
         assert_eq!(display.line_count(), 2);
         assert_rows(&display, "1234567890123456", "7               ");
         display.tick(10_000);
-        assert_eq!(display.ticker_offset(), 0);
+        assert_eq!(display.view_start(), 0);
 
         display.show_text("12345678901234567890123456789012");
         assert_eq!(display.line_count(), 2);
         assert_rows(&display, "1234567890123456", "7890123456789012");
         display.tick(10_000);
-        assert_eq!(display.ticker_offset(), 0);
+        assert_eq!(display.view_start(), 0);
 
-        // 33 chars: horizontal ticker over the flattened lines.
+        // 33 chars: three wrapped lines; the reader steps to the second window.
         display.show_text("123456789012345678901234567890123");
         assert_eq!(display.line_count(), 3);
-        assert_rows(&display, "1234567890123456", " 789012345678901");
-        display.tick(TICKER_STEP_MS + TICKER_START_PAUSE_MS - 1);
-        assert_eq!(display.ticker_offset(), 0);
+        assert_rows(&display, "1234567890123456", "7890123456789012");
+        display.tick(STEP_DWELL_MS - 1);
+        assert_eq!(display.view_start(), 0);
         display.tick(1);
-        assert_eq!(display.ticker_offset(), 1);
-        assert_rows(&display, "234567890123456 ", "7890123456789012");
-        display.tick(TICKER_STEP_MS);
-        assert_eq!(display.ticker_offset(), 2);
-        assert_rows(&display, "34567890123456 7", "890123456789012 ");
+        assert_eq!(display.view_start(), 1);
+        assert_rows(&display, "7890123456789012", "3               ");
+        display.tick(STEP_DWELL_MS);
+        assert_eq!(display.view_start(), 0);
+        assert_rows(&display, "1234567890123456", "7890123456789012");
     }
 
     #[test]
@@ -620,9 +665,14 @@ mod tests {
 
         display.show_text("a\n\nb");
         assert_eq!(display.line_count(), 3);
-        assert_rows(&display, "a  b            ", "                ");
-        display.tick(10_000);
-        assert_eq!(display.ticker_offset(), 0);
+        assert_rows(&display, "a               ", "                ");
+        display.tick(STEP_DWELL_MS - 1);
+        assert_eq!(display.view_start(), 0);
+        display.tick(1);
+        assert_eq!(display.view_start(), 1);
+        assert_rows(&display, "                ", "b               ");
+        display.tick(STEP_DWELL_MS);
+        assert_eq!(display.view_start(), 0);
 
         display.show_text("abc\n");
         assert_eq!(display.line_count(), 2);
@@ -631,7 +681,10 @@ mod tests {
         display.show_text("abc\n\n");
         assert_eq!(display.line_count(), 3);
         assert_rows(&display, "abc             ", "                ");
-        assert_eq!(display.ticker_offset(), 0);
+        assert_eq!(display.view_start(), 0);
+        display.tick(STEP_DWELL_MS);
+        assert_eq!(display.view_start(), 1);
+        assert_rows(&display, "                ", "                ");
 
         display.show_text("\n\n");
         assert_eq!(display.line_count(), 3);
@@ -639,48 +692,47 @@ mod tests {
     }
 
     #[test]
-    fn horizontal_ticker_shifts_symbols_left_to_right_through_text() {
+    fn stepped_reader_advances_one_line_at_a_time_and_loops() {
         let mut display = DisplayState::new();
-        display.show_text("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCD");
-        assert_eq!(display.line_count(), 3);
-        assert_rows(&display, "ABCDEFGHIJKLMNOP", " QRSTUVWXYZ01234");
-
-        // Offset 0 dwells extra long before the first symbol shift.
-        display.tick(TICKER_STEP_MS + TICKER_START_PAUSE_MS - 1);
-        assert_eq!(display.ticker_offset(), 0);
+        display.show_text("Line 1\nLine 2\nLine 3\nLine 4");
+        assert_eq!(display.line_count(), 4);
+        assert_rows(&display, "Line 1          ", "Line 2          ");
+        display.tick(STEP_DWELL_MS - 1);
+        assert_eq!(display.view_start(), 0);
+        assert_rows(&display, "Line 1          ", "Line 2          ");
         display.tick(1);
-        assert_eq!(display.ticker_offset(), 1);
-        assert_rows(&display, "BCDEFGHIJKLMNOP ", "QRSTUVWXYZ012345");
-        display.tick(TICKER_STEP_MS - 1);
-        assert_eq!(display.ticker_offset(), 1);
-        display.tick(1);
-        assert_eq!(display.ticker_offset(), 2);
-        assert_rows(&display, "CDEFGHIJKLMNOP Q", "RSTUVWXYZ012345 ");
-        display.tick(TICKER_STEP_MS);
-        assert_eq!(display.ticker_offset(), 3);
-        assert_rows(&display, "DEFGHIJKLMNOP QR", "STUVWXYZ012345 6");
+        assert_eq!(display.view_start(), 1);
+        assert_rows(&display, "Line 2          ", "Line 3          ");
+        display.tick(STEP_DWELL_MS);
+        assert_eq!(display.view_start(), 2);
+        assert_rows(&display, "Line 3          ", "Line 4          ");
+        display.tick(STEP_DWELL_MS);
+        assert_eq!(display.view_start(), 0);
+        assert_rows(&display, "Line 1          ", "Line 2          ");
     }
 
     #[test]
-    fn ticker_loops_after_gap_and_handles_large_ticks() {
+    fn stepped_reader_handles_large_ticks_and_short_messages_reset_it() {
         let mut display = DisplayState::new();
-        display.show_text("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCD");
-        // total = 16 + 1 + 16 + 1 + 8 = 42; max_offset = 42 + gap(4) = 46
-        // offset 0 dwell 750, then 46 offsets at 150 ms; wrap at 7650 ms.
-        display.tick(TICKER_STEP_MS + TICKER_START_PAUSE_MS);
-        assert_eq!(display.ticker_offset(), 1);
-        display.tick(150 * 44);
-        assert_eq!(display.ticker_offset(), 45);
-        display.tick(150);
-        assert_eq!(display.ticker_offset(), 46);
-        assert_rows(&display, "                ", "                ");
-        display.tick(150);
-        assert_eq!(display.ticker_offset(), 0);
-        assert_rows(&display, "ABCDEFGHIJKLMNOP", " QRSTUVWXYZ01234");
+        display.show_text("Line 1\nLine 2\nLine 3\nLine 4");
+        // Windows start at 0, 1, 2 then wrap: five dwells land on window 2.
+        display.tick(STEP_DWELL_MS * 3);
+        display.tick(STEP_DWELL_MS * 2 + 17);
+        assert_eq!(display.view_start(), 2);
+        display.tick(STEP_DWELL_MS - 17 - 1);
+        assert_eq!(display.view_start(), 2);
+        display.tick(1);
+        assert_eq!(display.view_start(), 0);
 
         display.tick(u16::MAX);
-        assert!(display.ticker_offset() <= 46);
+        assert!(display.view_start() <= 2);
         display.tick(0);
+
+        display.show_text("Short\nmessage");
+        assert_eq!(display.view_start(), 0);
+        display.tick(10_000);
+        assert_eq!(display.view_start(), 0);
+        assert_rows(&display, "Short           ", "message         ");
     }
 
     #[test]
@@ -723,26 +775,26 @@ mod tests {
     }
 
     #[test]
-    fn ping_pauses_ticker_and_new_message_cancels_ping() {
+    fn ping_pauses_stepped_reader_and_new_message_cancels_ping() {
         let mut display = DisplayState::new();
-        display.show_text("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCD");
-        display.tick(TICKER_STEP_MS + TICKER_START_PAUSE_MS);
-        assert_eq!(display.ticker_offset(), 1);
+        display.show_text("Line 1\nLine 2\nLine 3\nLine 4");
+        display.tick(STEP_DWELL_MS);
+        assert_eq!(display.view_start(), 1);
         display.show_ping(1, PingStats::default());
         display.tick(PING_OVERLAY_MS);
         assert!(!display.ping_active());
-        assert_eq!(display.ticker_offset(), 1);
-        display.tick(TICKER_STEP_MS - 1);
-        assert_eq!(display.ticker_offset(), 1);
+        assert_eq!(display.view_start(), 1);
+        display.tick(STEP_DWELL_MS - 1);
+        assert_eq!(display.view_start(), 1);
         display.tick(1);
-        assert_eq!(display.ticker_offset(), 2);
+        assert_eq!(display.view_start(), 2);
 
         display.show_ping(2, PingStats::default());
         assert!(display.ping_active());
         display.show_text("NEW");
         assert!(!display.ping_active());
         assert_rows(&display, "NEW             ", "                ");
-        assert_eq!(display.ticker_offset(), 0);
+        assert_eq!(display.view_start(), 0);
     }
 
     #[test]
@@ -761,13 +813,13 @@ mod tests {
     #[test]
     fn empty_text_and_raw_payloads_return_to_idle() {
         let mut display = DisplayState::new();
-        display.show_text("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCD");
-        display.tick(TICKER_STEP_MS + TICKER_START_PAUSE_MS);
-        assert_eq!(display.ticker_offset(), 1);
+        display.show_text("Line 1\nLine 2\nLine 3\nLine 4");
+        display.tick(STEP_DWELL_MS);
+        assert_eq!(display.view_start(), 1);
         display.show_text("");
         assert!(display.is_idle());
         assert_eq!(display.line_count(), 0);
-        assert_eq!(display.ticker_offset(), 0);
+        assert_eq!(display.view_start(), 0);
         assert_rows(&display, "UNO LCD RELAY   ", "READY 57600 8N1 ");
 
         display.show_text("hello");
@@ -884,37 +936,32 @@ mod tests {
     }
 
     #[test]
-    fn caps_at_sixteen_lines_and_tickers_long_stream() {
+    fn caps_at_sixteen_lines_and_steps_through_all_windows() {
         let mut display = DisplayState::new();
         let text = "A".repeat(256);
         display.show_text(&text);
         assert_eq!(display.line_count(), 16);
-        assert_rows(&display, "AAAAAAAAAAAAAAAA", " AAAAAAAAAAAAAAA");
+        assert_rows(&display, "AAAAAAAAAAAAAAAA", "AAAAAAAAAAAAAAAA");
+        assert_eq!(display.view_start(), 0);
 
-        // 16 lines of 16 A's joined by 15 spaces => total 271, max offset 275.
-        // offset 0 dwells 750 ms; then one column per 150 ms; full cycle 42_000 ms.
-        display.tick(TICKER_STEP_MS + TICKER_START_PAUSE_MS - 1);
-        assert_eq!(display.ticker_offset(), 0);
+        // Windows start at lines 0..=14; 15 dwells from start wrap back to line 0.
+        display.tick(STEP_DWELL_MS - 1);
+        assert_eq!(display.view_start(), 0);
         display.tick(1);
-        assert_eq!(display.ticker_offset(), 1);
-        display.tick(150 * 10);
-        assert_eq!(display.ticker_offset(), 11);
-        display.tick(42_000);
-        assert_eq!(display.ticker_offset(), 11);
+        assert_eq!(display.view_start(), 1);
+        display.tick(STEP_DWELL_MS * 13);
+        assert_eq!(display.view_start(), 14);
+        display.tick(STEP_DWELL_MS);
+        assert_eq!(display.view_start(), 0);
 
-        display.show_text(&text);
-        display.tick(41_999);
-        assert_eq!(display.ticker_offset(), 275);
-        assert_rows(&display, "                ", "                ");
-        display.tick(1);
-        assert_eq!(display.ticker_offset(), 0);
-        assert_rows(&display, "AAAAAAAAAAAAAAAA", " AAAAAAAAAAAAAAA");
+        display.tick(u16::MAX);
+        assert!(display.view_start() <= 14);
 
         // More than 16 logical lines are capped at 16.
         display.show_text(&"a\n".repeat(20));
         assert_eq!(display.line_count(), 16);
         assert!(!display.is_idle());
-        assert_eq!(display.ticker_offset(), 0);
+        assert_eq!(display.view_start(), 0);
     }
 
     #[test]
@@ -923,7 +970,7 @@ mod tests {
         let payload = vec![b'A'; 256];
         display.show_raw_curl(&payload);
         assert_eq!(display.line_count(), 16);
-        assert_rows(&display, "AAAAAAAAAAAAAAAA", " AAAAAAAAAAAAAAA");
+        assert_rows(&display, "AAAAAAAAAAAAAAAA", "AAAAAAAAAAAAAAAA");
     }
 
     #[test]
@@ -939,5 +986,117 @@ mod tests {
         assert_rows(&display, "PING #0042      ", "OK RX:12 ERR:3  ");
         display.tick(PING_OVERLAY_MS);
         assert_rows(&display, "under           ", "                ");
+    }
+    fn encode_varint(mut value: u32, out: &mut Vec<u8>) {
+        loop {
+            let mut byte = (value & 0x7F) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+    }
+
+    fn slides_payload(seq: u16, slides: &[(&str, &str, u16)], repeat: bool) -> Vec<u8> {
+        let mut out = vec![0x01];
+        encode_varint(seq as u32, &mut out);
+        out.push(0x05);
+        encode_varint(slides.len() as u32, &mut out);
+        for &(top, bottom, hold_ms) in slides {
+            encode_varint(top.len() as u32, &mut out);
+            out.extend_from_slice(top.as_bytes());
+            encode_varint(bottom.len() as u32, &mut out);
+            out.extend_from_slice(bottom.as_bytes());
+            encode_varint(hold_ms as u32, &mut out);
+        }
+        out.push(u8::from(repeat));
+        out
+    }
+
+    #[test]
+    fn slides_center_both_lines_and_advance_then_stay_on_last() {
+        let mut display = DisplayState::new();
+        let payload = slides_payload(
+            42,
+            &[("*Happy New Year*", "2027", 3000), ("Elina", "2027", 3000)],
+            false,
+        );
+        apply_frame_payload(&mut display, &payload, PingStats::default());
+        assert!(display.slides_active());
+        assert!(!display.is_idle());
+        assert_eq!(display.slide_index(), 0);
+        assert_rows(&display, "*Happy New Year*", "      2027      ");
+
+        display.tick(2999);
+        assert_eq!(display.slide_index(), 0);
+        assert_rows(&display, "*Happy New Year*", "      2027      ");
+        display.tick(1);
+        assert_eq!(display.slide_index(), 1);
+        assert_rows(&display, "     Elina      ", "      2027      ");
+
+        // Without repeat the last slide stays forever.
+        display.tick(60_000);
+        assert_eq!(display.slide_index(), 1);
+        assert_rows(&display, "     Elina      ", "      2027      ");
+
+        // New text cancels the slide sequence.
+        display.show_text("NEW");
+        assert!(!display.slides_active());
+        assert_rows(&display, "NEW             ", "                ");
+    }
+
+    #[test]
+    fn slides_repeat_and_ping_pauses_the_sequence() {
+        let mut display = DisplayState::new();
+        let payload = slides_payload(
+            7,
+            &[("TOP A", "BOTTOM A", 1000), ("TOP B", "BOTTOM B", 1500)],
+            true,
+        );
+        apply_frame_payload(&mut display, &payload, PingStats::default());
+        assert_rows(&display, "     TOP A      ", "    BOTTOM A    ");
+
+        display.tick(999);
+        assert_eq!(display.slide_index(), 0);
+        display.tick(1);
+        assert_eq!(display.slide_index(), 1);
+        assert_rows(&display, "     TOP B      ", "    BOTTOM B    ");
+
+        display.tick(900);
+        display.show_ping(3, PingStats::default());
+        display.tick(PING_OVERLAY_MS);
+        assert!(!display.ping_active());
+        assert_eq!(display.slide_index(), 1);
+
+        display.tick(599);
+        assert_eq!(display.slide_index(), 1);
+        display.tick(1);
+        assert_eq!(display.slide_index(), 0);
+        assert_rows(&display, "     TOP A      ", "    BOTTOM A    ");
+    }
+
+    #[test]
+    fn slides_default_hold_truncation_sanitization_and_single_slide() {
+        let mut display = DisplayState::new();
+        let payload = slides_payload(1, &[("0123456789ABCDEFGH", "a\tb\u{e9}", 0)], true);
+        apply_frame_payload(&mut display, &payload, PingStats::default());
+        assert_eq!(display.slide_index(), 0);
+        assert_rows(&display, "0123456789ABCDEF", "      a b?      ");
+        // A zero hold uses DEFAULT_SLIDE_MS; a single slide never changes.
+        display.tick(u16::MAX);
+        assert_eq!(display.slide_index(), 0);
+        assert_rows(&display, "0123456789ABCDEF", "      a b?      ");
+
+        let payload = slides_payload(2, &[("ONE", "", 0), ("TWO", "", 0)], false);
+        apply_frame_payload(&mut display, &payload, PingStats::default());
+        display.tick(DEFAULT_SLIDE_MS - 1);
+        assert_eq!(display.slide_index(), 0);
+        display.tick(1);
+        assert_eq!(display.slide_index(), 1);
+        assert_rows(&display, "      TWO       ", "                ");
     }
 }
